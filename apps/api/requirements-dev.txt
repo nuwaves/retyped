@@ -1,0 +1,5 @@
+# Dev/CI-only tools; not installed in the production image.
+-r requirements.txt
+mypy==2.4.1
+django-stubs==6.1.2
+djangorestframework-stubs==3.18.2

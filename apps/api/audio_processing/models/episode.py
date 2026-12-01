@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import mimetypes
 import time
@@ -421,16 +422,12 @@ class Episode(
             episode_data["subtitle"] = entry.subtitle[:2000]
 
         if hasattr(entry, "itunes_episode") and entry.itunes_episode:
-            try:
+            with contextlib.suppress(ValueError, TypeError):
                 episode_data["episode_number"] = int(entry.itunes_episode)
-            except (ValueError, TypeError):
-                pass
 
         if hasattr(entry, "itunes_season") and entry.itunes_season:
-            try:
+            with contextlib.suppress(ValueError, TypeError):
                 episode_data["season_number"] = int(entry.itunes_season)
-            except (ValueError, TypeError):
-                pass
 
         if hasattr(entry, "itunes_episodetype") and entry.itunes_episodetype:
             episode_data["episode_type"] = entry.itunes_episodetype
@@ -441,10 +438,9 @@ class Episode(
         # if hasattr(entry, 'tags') and entry.tags:
         #     episode_data['itunes_keywords'] = [tag.term for tag in entry.tags if hasattr(tag, 'term')]
 
-        if hasattr(entry, "content") and entry.content:
-            # Get the first content item (usually HTML)
-            if len(entry.content) > 0:
-                episode_data["content_encoded"] = entry.content[0].get("value", "")
+        # Get the first content item (usually HTML)
+        if hasattr(entry, "content") and entry.content and len(entry.content) > 0:
+            episode_data["content_encoded"] = entry.content[0].get("value", "")
 
         if hasattr(entry, "transcript") and entry.transcript:
             episode_data["has_public_transcript"] = True

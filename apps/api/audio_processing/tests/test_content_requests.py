@@ -80,7 +80,7 @@ class EpisodeContentRequestTest(TestCase):
         self.client.force_authenticate(self.user)
         # Five requests on five earlier days this month.
         now = datetime(2026, 11, 20, 12, tzinfo=UTC)
-        for day, episode in zip(range(1, 6), self.episodes[1:6]):
+        for day, episode in zip(range(1, 6), self.episodes[1:6], strict=False):
             request = ContentRequest.objects.create(user=self.user, episode=episode)
             ContentRequest.objects.filter(pk=request.pk).update(
                 created_at=now.replace(day=day)

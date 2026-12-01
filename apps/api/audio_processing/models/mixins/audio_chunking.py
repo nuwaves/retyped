@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import re
@@ -47,11 +48,9 @@ def preprocess_audio(input_path: Path) -> Path:
         )
         return output_path
     except subprocess.CalledProcessError as e:
-        try:
+        with contextlib.suppress(Exception):
             output_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise RuntimeError(f"FFmpeg conversion failed: {e.stderr}")
+        raise RuntimeError(f"FFmpeg conversion failed: {e.stderr}") from e
 
 
 def transcribe_single_chunk(
@@ -76,7 +75,7 @@ def transcribe_single_chunk(
     rate_limit_retries = 0
 
     while True:
-        temp_file = tempfile.NamedTemporaryFile(suffix=".flac", delete=False)
+        temp_file = tempfile.NamedTemporaryFile(suffix=".flac", delete=False)  # noqa: SIM115 (delete=False, removed in finally)
         try:
             chunk.export(temp_file.name, format="flac")
             start_time = time.time()
@@ -106,10 +105,8 @@ def transcribe_single_chunk(
                 print(f"Error transcribing chunk {chunk_num}: {str(e)}")
                 raise
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 Path(temp_file.name).unlink(missing_ok=True)
-            except Exception:
-                pass
 
 
 def find_longest_common_sequence(
@@ -166,7 +163,7 @@ def find_longest_common_sequence(
                     "Mismatched subsequences detected during transcript merging."
                 )
 
-            matches = sum(a == b for a, b in zip(left, right))
+            matches = sum(a == b for a, b in zip(left, right, strict=False))
 
             # Normalize matches by position and add epsilon
             matching = matches / float(i) + eps
@@ -246,10 +243,10 @@ def merge_transcripts(results: list[tuple[dict, int]]) -> dict:
                 word["start"] = word["start"] + (chunk_start_ms / 1000)
                 word["end"] = word["end"] + (chunk_start_ms / 1000)
             words.extend(chunk_words)
-        elif hasattr(chunk, "words") and getattr(chunk, "words") is not None:
+        elif hasattr(chunk, "words") and chunk.words is not None:
             has_words = True
             # Handle Pydantic model for words
-            chunk_words = getattr(chunk, "words")
+            chunk_words = chunk.words
             processed_words = []
             for word in chunk_words:
                 if hasattr(word, "model_dump"):
@@ -299,7 +296,7 @@ def merge_transcripts(results: list[tuple[dict, int]]) -> dict:
     final_segments = []
     processed_chunks = []
 
-    for i, (chunk, chunk_start_ms) in enumerate(results):
+    for i, (chunk, _chunk_start_ms) in enumerate(results):
         data = chunk.model_dump() if hasattr(chunk, "model_dump") else chunk
 
         # Handle both dictionary and object access for segments
@@ -534,7 +531,7 @@ def transcribe_audio_in_chunks(
         try:
             audio = AudioSegment.from_file(processed_path, format="flac")
         except Exception as e:
-            raise RuntimeError(f"Failed to load audio: {str(e)}")
+            raise RuntimeError(f"Failed to load audio: {str(e)}") from e
 
         duration = len(audio)
         print(f"Audio duration: {duration / 1000:.2f}s")
@@ -572,7 +569,5 @@ def transcribe_audio_in_chunks(
     # Clean up temp files regardless of successful creation
     finally:
         if processed_path:
-            try:
+            with contextlib.suppress(Exception):
                 Path(processed_path).unlink(missing_ok=True)
-            except Exception:
-                pass

@@ -128,7 +128,7 @@ def get_speaker_names_prompt(episode, intro, samples):
         + "\n".join(f"- {line}" for line in sample["lines"])
         for label, sample in samples.items()
     )
-    answer = json.dumps({label: "Full Name or null" for label in samples})
+    answer = json.dumps(dict.fromkeys(samples, "Full Name or null"))
     return f"""This podcast transcript already marks who is speaking with labels like "Speaker 1". Work out the real name of the person behind each label.
 
 Podcast: {episode.podcast.name}
