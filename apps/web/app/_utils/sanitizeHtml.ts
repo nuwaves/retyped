@@ -9,7 +9,7 @@ const defaultOptions: sanitizeHtml.IOptions = {
     a: ['href', 'target', 'rel']
   },
   transformTags: {
-    a: (tagName, attribs) => {
+    a: (_tagName, attribs) => {
       return {
         tagName: 'a',
         attribs: {

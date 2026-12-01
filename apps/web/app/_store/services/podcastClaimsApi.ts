@@ -51,7 +51,7 @@ export const podcastClaimsApi = clientApi.injectEndpoints({
         url: `claims/verify/${verificationKey}/`,
         method: 'POST',
       }),
-      invalidatesTags: (result, error, verificationKey) => [
+      invalidatesTags: (_result, _error, verificationKey) => [
         { type: 'PodcastClaim', id: 'LIST' },
         { type: 'PodcastClaim', id: `VERIFY_${verificationKey}` },
         { type: 'Podcast', id: 'LIST' },

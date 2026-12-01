@@ -42,7 +42,7 @@ export const podcastsApi = clientApi.injectEndpoints({
         url: `podcasts/${slug}/episodes`,
         params: { limit, offset },
       }),
-      providesTags: (result, error, { slug }) =>
+      providesTags: (result, _error, { slug }) =>
         result
           ? [
               ...result.results.map(({ id }) => ({ type: 'Episode' as const, id })),

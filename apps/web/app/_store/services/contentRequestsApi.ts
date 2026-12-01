@@ -15,7 +15,7 @@ export const contentRequestsApi = clientApi.injectEndpoints({
         url: `episodes/${slug}/content-request/`,
         params: { _t: Date.now() },
       }),
-      providesTags: (result, error, { slug }) => [{ type: 'ContentRequest', id: slug }],
+      providesTags: (_result, _error, { slug }) => [{ type: 'ContentRequest', id: slug }],
     }),
 
     // POST /api/v1/episodes/{slug}/content-request/
@@ -24,7 +24,7 @@ export const contentRequestsApi = clientApi.injectEndpoints({
         url: `episodes/${slug}/content-request/`,
         method: 'POST',
       }),
-      invalidatesTags: (result, error, slug) => [{ type: 'ContentRequest', id: slug }],
+      invalidatesTags: (_result, _error, slug) => [{ type: 'ContentRequest', id: slug }],
     }),
   }),
 });

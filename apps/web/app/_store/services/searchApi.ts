@@ -8,7 +8,7 @@ export const searchApi = clientApi.injectEndpoints({
         url: 'search/',
         params: { q },
       }),
-      providesTags: (result, error, { q }) => [
+      providesTags: (_result, _error, { q }) => [
         { type: 'Episode', id: `SEARCH_${q}` },
         { type: 'Podcast', id: `SEARCH_${q}` },
       ],

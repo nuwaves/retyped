@@ -27,7 +27,7 @@ export const bookmarksApi = clientApi.injectEndpoints({
         url: `bookmarks/${entity_type}/`,
         params: { limit, offset, _t: Date.now() },
       }),
-      providesTags: (result, error, { entity_type }) =>
+      providesTags: (result, _error, { entity_type }) =>
         result
           ? [
               ...result.results.map(({ id }) => ({ type: 'Bookmark' as const, id })),
