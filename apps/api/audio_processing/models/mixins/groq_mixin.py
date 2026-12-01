@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import os
 import re
@@ -207,10 +208,8 @@ class GroqMixin:
                 return None
         finally:
             if tmp_path:
-                try:
+                with contextlib.suppress(Exception):
                     os.remove(tmp_path)
-                except Exception:
-                    pass
 
     def generate_speaker_script(self):
         """

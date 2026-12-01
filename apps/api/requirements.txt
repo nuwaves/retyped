@@ -30,3 +30,5 @@ django-admin-tools-stats
 feedparser
 nh3==0.3.7
 redis==5.2.1
+# Property-based tests (audio_processing/tests/test_parsers_property.py); runs in api-tests CI.
+hypothesis==6.170.27

@@ -1,3 +1,4 @@
+import contextlib
 import logging
 from datetime import timedelta
 
@@ -202,10 +203,8 @@ def process_complete_workflow(episode_id):
     except Exception as e:
         error_msg = f"Error in complete workflow: {str(e)}"
         logger.error(error_msg)
-        try:
+        with contextlib.suppress(Exception):
             Episode.objects.get(pk=episode_id).mark_processing_failed(error_msg)
-        except Exception:
-            pass
         return {"success": False, "error": error_msg}
 
 

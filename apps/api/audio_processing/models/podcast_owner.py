@@ -101,11 +101,12 @@ class PodcastOwner(models.Model):
             self.date_approved = timezone.now()
         elif self.approval_status == "rejected" and not self.date_rejected:
             self.date_rejected = timezone.now()
-        elif self.approval_status == "pending":
-            if self.date_approved or self.date_rejected:
-                # If status is pending, clear any approval/rejection dates
-                self.date_approved = None
-                self.date_rejected = None
+        elif self.approval_status == "pending" and (
+            self.date_approved or self.date_rejected
+        ):
+            # If status is pending, clear any approval/rejection dates
+            self.date_approved = None
+            self.date_rejected = None
 
     @property
     def full_name(self):
