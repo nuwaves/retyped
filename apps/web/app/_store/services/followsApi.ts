@@ -27,7 +27,7 @@ export const followsApi = clientApi.injectEndpoints({
         url: `follows/${entity_type}/`,
         params: { limit, offset },
       }),
-      providesTags: (result, error, { entity_type }) =>
+      providesTags: (result, _error, { entity_type }) =>
         result
           ? [
               ...result.results.map(({ id }) => ({ type: 'Follow' as const, id })),
@@ -55,7 +55,7 @@ export const followsApi = clientApi.injectEndpoints({
         url: `follows/${id}/`,
         method: 'DELETE',
       }),
-      invalidatesTags: (result, error, id) => [
+      invalidatesTags: (_result, _error, id) => [
         { type: 'Follow', id },
         { type: 'Follow', id: 'LIST' },
       ],
