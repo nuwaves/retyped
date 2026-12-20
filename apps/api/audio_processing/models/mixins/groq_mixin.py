@@ -9,7 +9,10 @@ import requests
 from constance import config
 from django.conf import settings
 
-from audio_processing.models.mixins.audio_chunking import transcribe_audio_in_chunks
+from audio_processing.models.mixins.audio_chunking import (
+    extract_segments,
+    transcribe_audio_in_chunks,
+)
 from audio_processing.prompts import get_speaker_transcript_prompt
 from audio_processing.speaker_names import has_speaker_turns, name_speakers
 from audio_processing.utils.llm import post_chat_completion
@@ -180,6 +183,7 @@ class GroqMixin:
                 # Use the mixin to chunk and transcribe
                 result = transcribe_audio_in_chunks(Path(tmp_path))
                 transcript = result.get("text", "")
+                segments = extract_segments(result)
             else:
                 # Single file, send as usual
                 with open(tmp_path, "rb"):
@@ -187,7 +191,8 @@ class GroqMixin:
                         "url": (None, clean_url),
                         "model": (None, config.TEXT_TO_SPEECH_MODEL),
                         "language": (None, "en"),
-                        "response_format": (None, "json"),
+                        "response_format": (None, "verbose_json"),
+                        "timestamp_granularities[]": (None, "segment"),
                     }
                     # Groq fetches and transcribes the whole file during this request.
                     response = requests.post(
@@ -197,9 +202,12 @@ class GroqMixin:
                         timeout=TRANSCRIPTION_TIMEOUT,
                     )
                     response.raise_for_status()
-                    transcript = response.json().get("text", "")
+                    body = response.json()
+                    transcript = body.get("text", "")
+                    segments = extract_segments(body)
             if transcript.strip():
                 self.transcript = transcript
+                self.transcript_segments = segments
                 self.save()
                 logger.info(f"Transcript updated for: {self.raw_audio_url}")
                 return transcript

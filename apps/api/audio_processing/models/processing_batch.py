@@ -8,6 +8,7 @@ from django.db import models
 from django.utils import timezone
 
 from audio_processing.models.episode import Episode
+from audio_processing.models.mixins.audio_chunking import extract_segments
 from audio_processing.transcript_manager import resolve_batch_pending
 
 logger = logging.getLogger(__name__)
@@ -204,7 +205,9 @@ class ProcessingBatch(models.Model):
             if not custom_id.startswith("episode-"):
                 return False
             episode_id = int(custom_id.split("-", 1)[1])
-            transcript = (response.get("body") or {}).get("text") or ""
+            body = response.get("body") or {}
+            transcript = body.get("text") or ""
+            segments = extract_segments(body)
         except (ValueError, AttributeError):
             logger.warning("Skipping unreadable Groq batch output line")
             return False
@@ -212,7 +215,9 @@ class ProcessingBatch(models.Model):
             return False
         return bool(
             Episode.objects.filter(pk=episode_id).update(
-                transcript=transcript, updated_at=timezone.now()
+                transcript=transcript,
+                transcript_segments=segments,
+                updated_at=timezone.now(),
             )
         )
 

@@ -196,6 +196,14 @@ class Episode(
     transcript = models.TextField(
         blank=True, null=True, help_text="Raw transcript from speech-to-text"
     )
+    transcript_segments = models.JSONField(
+        blank=True,
+        null=True,
+        help_text=(
+            "Speech-to-text segments [{start, end, text}] in seconds; "
+            "null for episodes transcribed before timestamps were kept"
+        ),
+    )
     script_transcript = models.TextField(
         blank=True,
         null=True,
@@ -757,7 +765,8 @@ class Episode(
                 "model": config.TEXT_TO_SPEECH_MODEL,
                 "language": "en",
                 "url": audio_url,
-                "response_format": "json",
+                "response_format": "verbose_json",
+                "timestamp_granularities": ["segment"],
             },
         }
 
