@@ -193,6 +193,67 @@ def find_longest_common_sequence(
     return "".join(total_sequence)
 
 
+def extract_segments(data) -> list[dict] | None:
+    """
+    Reduce a Groq verbose_json response (dict or model) to
+    [{"start", "end", "text"}] with times in seconds, rounded to 2 decimals.
+    Returns None when the response has no usable segments.
+    """
+    if hasattr(data, "model_dump"):
+        data = data.model_dump()
+    raw = data.get("segments") if isinstance(data, dict) else None
+    segments = []
+    for seg in raw or []:
+        if hasattr(seg, "model_dump"):
+            seg = seg.model_dump()
+        try:
+            start = round(float(seg["start"]), 2)
+            end = round(float(seg["end"]), 2)
+            text = str(seg.get("text", "")).strip()
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if text:
+            segments.append({"start": start, "end": end, "text": text})
+    return segments or None
+
+
+def merge_segment_timestamps(results: list[tuple[dict, int]]) -> list[dict]:
+    """
+    Merge per-chunk segments onto one timeline.
+
+    Segment times in each chunk are relative to the chunk, so every segment is
+    shifted by its chunk's start offset (milliseconds). Chunks overlap, so each
+    boundary is cut at the middle of the overlap: the earlier chunk keeps
+    segments that start before it, the later chunk those that start at or after it.
+    """
+    chunks = []
+    for chunk, start_ms in results:
+        offset = start_ms / 1000
+        segs = extract_segments(chunk) or []
+        chunks.append(
+            [
+                {
+                    "start": round(s["start"] + offset, 2),
+                    "end": round(s["end"] + offset, 2),
+                    "text": s["text"],
+                }
+                for s in segs
+            ]
+        )
+    merged = []
+    cut_before = float("-inf")
+    for i, segs in enumerate(chunks):
+        if i < len(chunks) - 1:
+            next_start = results[i + 1][1] / 1000
+            last_end = max((s["end"] for s in segs), default=next_start)
+            cut_after = (next_start + max(last_end, next_start)) / 2
+        else:
+            cut_after = float("inf")
+        merged.extend(s for s in segs if cut_before <= s["start"] < cut_after)
+        cut_before = cut_after
+    return merged
+
+
 def merge_transcripts(results: list[tuple[dict, int]]) -> dict:
     """
     Merge transcription chunks and handle overlaps.
@@ -446,7 +507,9 @@ def merge_transcripts(results: list[tuple[dict, int]]) -> dict:
     )
 
     # Create result with both segments and words (if available)
-    result = {"text": final_text, "segments": final_segments}
+    # The text above is unchanged; the stored segments are re-timed onto the
+    # whole-file timeline (chunk-relative times would be wrong after chunk 1).
+    result = {"text": final_text, "segments": merge_segment_timestamps(results)}
 
     # Include word-level timestamps if available
     if has_words:
