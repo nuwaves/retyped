@@ -7,8 +7,10 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
+from audio_processing import worker_queue
 from audio_processing.models.episode import Episode
 from audio_processing.models.mixins.audio_chunking import extract_segments
+from audio_processing.models.transcription_job import TranscriptionJob
 from audio_processing.transcript_manager import resolve_batch_pending
 
 logger = logging.getLogger(__name__)
@@ -174,7 +176,7 @@ class ProcessingBatch(models.Model):
             )
             out_resp.raise_for_status()
             for line in out_resp.iter_lines():
-                if line and self._apply_result_line(line):
+                if line and self._apply_result_line(line, self.created_at):
                     updated += 1
 
         failed = len(self.episode_ids) - updated if self.episode_ids else 0
@@ -194,7 +196,7 @@ class ProcessingBatch(models.Model):
         }
 
     @staticmethod
-    def _apply_result_line(line):
+    def _apply_result_line(line, submitted_at=None):
         """Save the transcript from one output line. Returns True if one was saved."""
         try:
             data = json.loads(line)
@@ -212,6 +214,14 @@ class ProcessingBatch(models.Model):
             logger.warning("Skipping unreadable Groq batch output line")
             return False
         if not transcript.strip():
+            return False
+        if (
+            submitted_at
+            and TranscriptionJob.objects.filter(
+                episode_id=episode_id, completed_at__gte=submitted_at
+            ).exists()
+        ):
+            # The worker got there after this batch was sent; keep its result.
             return False
         return bool(
             Episode.objects.filter(pk=episode_id).update(
@@ -262,6 +272,11 @@ class ProcessingBatch(models.Model):
     @classmethod
     def run_transcription_batches(cls):
         """Submit waiting episodes in new batches, then apply finished batches."""
+        try:
+            worker_queue.maintain()
+        except Exception:
+            # Never let the worker's upkeep stop the Groq batches.
+            logger.exception("Transcription worker upkeep failed")
         submitted = cls.submit_pending_transcriptions()
         return {
             "submitted": [batch.id for batch in submitted],

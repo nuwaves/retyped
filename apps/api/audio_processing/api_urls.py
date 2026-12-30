@@ -7,7 +7,7 @@ All API endpoints are versioned and nested under /api/v1/
 from django.urls import include, path
 
 from .paid_api.urls import paid_api_patterns
-from .views import EpisodeViewSet, PodcastViewSet, TagsViewSet
+from .views import EpisodeViewSet, PodcastViewSet, TagsViewSet, worker_views
 from .views.bookmarks_viewsets import BookmarkViewSet
 from .views.claim_verification_viewsets import ClaimVerificationView
 from .views.content_request_views import EpisodeContentRequestView
@@ -20,6 +20,24 @@ from .views.topics_viewsets import TopicViewSet
 from .views.user_analytics_viewsets import UserAnalyticsViewSet
 
 api_v1_patterns = [
+    # The outside transcription worker (its own bearer token). No trailing
+    # slash: the web app's /api/proxy strips it.
+    path("worker/claim", worker_views.claim, name="api-v1-worker-claim"),
+    path(
+        "worker/jobs/<int:job_id>/renew",
+        worker_views.renew,
+        name="api-v1-worker-renew",
+    ),
+    path(
+        "worker/jobs/<int:job_id>/transcript",
+        worker_views.transcript,
+        name="api-v1-worker-transcript",
+    ),
+    path(
+        "worker/jobs/<int:job_id>/failure",
+        worker_views.failure,
+        name="api-v1-worker-failure",
+    ),
     # Entities endpoints
     path(
         "entities/", EntityViewSet.as_view({"get": "list"}), name="api-v1-entities-list"

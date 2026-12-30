@@ -11,7 +11,7 @@ from constance import config
 from django.conf import settings
 from django.contrib.postgres.indexes import GinIndex
 from django.contrib.postgres.search import SearchVectorField
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 from django.utils.html import strip_tags
 from django.utils.text import slugify
@@ -67,6 +67,8 @@ class Episode(
     # Groq batch job: waiting to be added to a batch, then waiting for the batch.
     BATCH_PENDING_STEP = "batch pending"
     BATCH_SUBMITTED_STEP = "batch submitted"
+    # Waiting for the outside transcription worker (worker_queue).
+    WORKER_PENDING_STEP = "worker pending"
 
     processing_status = models.CharField(
         max_length=16,
@@ -720,8 +722,13 @@ class Episode(
         "realtime" or realtime=True. It waits as queued until the next batch run
         (ProcessingBatch.run_transcription_batches) gets its transcript, and the
         rest of the workflow is queued then.
+
+        In "worker" mode it waits for the outside worker instead (see
+        worker_queue); realtime=True then means a user is waiting for it.
         """
+        from audio_processing.models.transcription_job import TranscriptionJob
         from audio_processing.tasks.episode_tasks import process_complete_workflow
+        from audio_processing.worker_queue import queue_for_worker
 
         busy = self.processing_status in (
             self.ProcessingStatus.QUEUED,
@@ -730,25 +737,37 @@ class Episode(
         if busy and not force and not self.is_stalled:
             return False
 
+        use_worker = not self.transcript and config.TRANSCRIPTION_MODE == "worker"
         use_batch = (
-            not realtime
+            not use_worker
+            and not realtime
             and not self.transcript
             and config.TRANSCRIPTION_MODE != "realtime"
         )
         self.processing_status = self.ProcessingStatus.QUEUED
-        self.processing_step = self.BATCH_PENDING_STEP if use_batch else ""
+        if use_worker:
+            self.processing_step = self.WORKER_PENDING_STEP
+        else:
+            self.processing_step = self.BATCH_PENDING_STEP if use_batch else ""
         self.processing_queued_at = timezone.now()
         self.error = None
-        self.save(
-            update_fields=[
-                "processing_status",
-                "processing_step",
-                "processing_queued_at",
-                "error",
-                "updated_at",
-            ]
-        )
-        if not use_batch:
+        with transaction.atomic():
+            self.save(
+                update_fields=[
+                    "processing_status",
+                    "processing_step",
+                    "processing_queued_at",
+                    "error",
+                    "updated_at",
+                ]
+            )
+            if use_worker:
+                queue_for_worker(self, user_requested=realtime)
+            else:
+                TranscriptionJob.objects.filter(
+                    episode_id=self.id, llm_deferred=True
+                ).update(llm_deferred=False)
+        if not use_batch and not use_worker:
             process_complete_workflow.delay(self.id)
         return True
 

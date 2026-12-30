@@ -14,6 +14,7 @@ from . import (
     quote_admin,  # noqa: F401
     tag_admin,  # noqa: F401
     topic_admin,  # noqa: F401
+    transcription_job_admin,  # noqa: F401
     user_analytics_admin,  # noqa: F401
 )
 

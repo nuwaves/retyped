@@ -368,7 +368,8 @@ def apply_publisher_transcript(episode, transcript):
     fields = ["transcript", "transcript_source", "updated_at"]
     resume = (
         episode.processing_status == Episode.ProcessingStatus.QUEUED
-        and episode.processing_step == Episode.BATCH_PENDING_STEP
+        and episode.processing_step
+        in (Episode.BATCH_PENDING_STEP, Episode.WORKER_PENDING_STEP)
     )
     if resume:
         episode.processing_step = ""

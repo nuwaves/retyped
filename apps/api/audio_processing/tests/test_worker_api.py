@@ -81,6 +81,15 @@ class Helpers:
             **kwargs,
         )
 
+    def publisher_history(self):
+        """An earlier episode showing the podcast publishes transcripts."""
+        self.episode(
+            "earlier",
+            days_old=10,
+            transcript="x",
+            transcript_links=[{"url": "https://cdn.example/e.vtt", "type": "text/vtt"}],
+        )
+
     def queued(self, title, days_old=0, realtime=False, **kwargs):
         episode = self.episode(title, days_old, **kwargs)
         self.assertTrue(episode.queue_processing(realtime=realtime))
@@ -152,7 +161,10 @@ class ModeOffTest(Helpers, TestCase):
         episode.refresh_from_db()
         self.assertEqual(episode.processing_step, Episode.BATCH_PENDING_STEP)
         self.assertIsNone(self.claim())
-        with patch(POST, side_effect=groq_responses()) as post:
+        with (
+            patch(POST, side_effect=groq_responses()) as post,
+            patch.object(ProcessingBatch, "process_pending_batches", return_value=[]),
+        ):
             self.run_batches()
         self.assertEqual(post.call_count, 2)
         self.assertFalse(TranscriptionJob.objects.exists())
@@ -231,9 +243,7 @@ class PriorityTest(WorkerTestCase):
             self.assertEqual(self.claim()["episode_id"], in_paused.id)
 
     def test_publisher_wait_is_respected(self, delay):
-        self.episode(
-            "earlier", days_old=10, transcript="x", transcript_source="publisher:json"
-        )
+        self.publisher_history()
         episode = self.queued("a")
         self.assertIsNone(self.claim())
         Episode.objects.filter(pk=episode.pk).update(
@@ -345,7 +355,10 @@ class LeaseTest(WorkerTestCase):
 @patch(DELAY)
 class FallbackTest(WorkerTestCase):
     def assert_sent_to_groq_once(self, episode, job=None):
-        with patch(POST, side_effect=groq_responses()) as post:
+        with (
+            patch(POST, side_effect=groq_responses()) as post,
+            patch.object(ProcessingBatch, "process_pending_batches", return_value=[]),
+        ):
             self.run_batches()
         self.assertEqual(post.call_count, 2)
         episode.refresh_from_db()
@@ -406,9 +419,7 @@ class FallbackTest(WorkerTestCase):
         post.assert_not_called()
 
     def test_publisher_wait_does_not_count(self, delay):
-        self.episode(
-            "earlier", days_old=10, transcript="x", transcript_source="publisher:json"
-        )
+        self.publisher_history()
         episode = self.queued("a")
         self.run_batches()
         self.assertIsNone(TranscriptionJob.objects.get(episode=episode).eligible_at)
