@@ -1,3 +1,4 @@
+import io
 import logging
 import time
 from datetime import datetime
@@ -17,6 +18,7 @@ from audio_processing.transcript_manager import (
     USER_AGENT,
     extract_transcript_links,
 )
+from audio_processing.utils import safe_fetch
 
 logger = logging.getLogger(__name__)
 
@@ -147,7 +149,8 @@ class Podcast(models.Model, SearchableMixin):
             # Download the XML ourselves so the transcript links can be read
             # from it too: feedparser keeps only one per episode.
             feed_xml = self._download_feed()
-            feed = feedparser.parse(feed_xml)
+            # A stream, so the body is only ever read as content.
+            feed = feedparser.parse(io.BytesIO(feed_xml))
             feed.transcript_links = extract_transcript_links(feed_xml)
 
             if feed.bozo:
@@ -164,13 +167,11 @@ class Podcast(models.Model, SearchableMixin):
             return None
 
     def _download_feed(self):
-        resp = requests.get(
+        return safe_fetch.fetch_bytes(
             self.url,
             timeout=settings.HTTP_TIMEOUT,
             headers={"User-Agent": USER_AGENT},
         )
-        resp.raise_for_status()
-        return resp.content
 
     def refresh_transcript_links(self):
         """

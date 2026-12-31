@@ -10,7 +10,7 @@ from audio_processing.models import Episode, Podcast, ProcessingBatch
 from audio_processing.models.mixins import audio_chunking
 
 POST = "audio_processing.models.mixins.groq_mixin.requests.post"
-GET = "audio_processing.models.mixins.groq_mixin.requests.get"
+GET = "audio_processing.models.mixins.groq_mixin.safe_fetch.get"
 
 VERBOSE = {
     "text": " Hello there. General Kenobi.",

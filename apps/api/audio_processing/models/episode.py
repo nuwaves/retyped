@@ -27,6 +27,7 @@ from audio_processing.transcript_manager import (
     best_publisher_transcript,
     links_for_entry,
 )
+from audio_processing.utils import safe_fetch
 from audio_processing.utils.storage import (
     audio_download_url,
     get_s3_client,
@@ -565,7 +566,7 @@ class Episode(
 
             # Download the audio file
             logger.info(f"Downloading audio file from: {audio_url}")
-            response = requests.get(audio_url, stream=True, timeout=300)
+            response = safe_fetch.get(audio_url, stream=True, timeout=300)
             response.raise_for_status()
 
             # Determine file extension from URL or Content-Type
@@ -611,7 +612,11 @@ class Episode(
             # Upload to S3
             logger.info(f"Uploading audio file to S3: s3://{bucket_name}/{s3_key}")
             s3_client.upload_fileobj(
-                response.raw,
+                safe_fetch.LimitedReader(
+                    response.raw,
+                    safe_fetch.MAX_AUDIO_BYTES,
+                    safe_fetch.AUDIO_DEADLINE,
+                ),
                 bucket_name,
                 s3_key,
                 ExtraArgs={

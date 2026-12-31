@@ -27,6 +27,8 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
+from audio_processing.utils import safe_fetch
+
 logger = logging.getLogger(__name__)
 
 PODCAST_NS = "https://podcastindex.org/namespace/1.0"
@@ -276,7 +278,7 @@ def ranked_links(links):
 def fetch_transcript(url, fmt):
     """Download and parse one transcript file. Returns PublisherTranscript or None."""
     try:
-        resp = requests.get(
+        resp = safe_fetch.get(
             url,
             timeout=settings.HTTP_TIMEOUT,
             headers={"User-Agent": USER_AGENT},

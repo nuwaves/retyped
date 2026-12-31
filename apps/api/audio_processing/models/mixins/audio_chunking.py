@@ -12,6 +12,7 @@ from groq import Groq, RateLimitError
 from pydub import AudioSegment
 
 # Give up on a chunk after this many rate-limit waits (60 seconds each).
+FFMPEG_TIMEOUT = 60 * 60  # seconds
 MAX_RATE_LIMIT_RETRIES = 10
 
 
@@ -33,8 +34,14 @@ def preprocess_audio(input_path: Path) -> Path:
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                # The input is downloaded audio: read local files only, and
+                # only as one of these containers.
+                "-protocol_whitelist",
+                "file",
+                "-format_whitelist",
+                "mp3,aac,mov,ogg,wav,flac,matroska,aiff",
                 "-i",
-                str(input_path),
+                f"file:{input_path}",
                 "-ar",
                 "16000",
                 "-ac",
@@ -45,12 +52,14 @@ def preprocess_audio(input_path: Path) -> Path:
                 str(output_path),
             ],
             check=True,
+            timeout=FFMPEG_TIMEOUT,
         )
         return output_path
-    except subprocess.CalledProcessError as e:
+    except subprocess.SubprocessError as e:
         with contextlib.suppress(Exception):
             output_path.unlink(missing_ok=True)
-        raise RuntimeError(f"FFmpeg conversion failed: {e.stderr}") from e
+        stderr = getattr(e, "stderr", None)
+        raise RuntimeError(f"FFmpeg conversion failed: {stderr}") from e
 
 
 def transcribe_single_chunk(

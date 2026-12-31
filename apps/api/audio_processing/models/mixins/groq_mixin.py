@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 
 import requests
@@ -15,6 +16,7 @@ from audio_processing.models.mixins.audio_chunking import (
 )
 from audio_processing.prompts import get_speaker_transcript_prompt
 from audio_processing.speaker_names import has_speaker_turns, name_speakers
+from audio_processing.utils import safe_fetch
 from audio_processing.utils.llm import post_chat_completion
 from audio_processing.utils.storage import audio_download_url
 
@@ -167,16 +169,29 @@ class GroqMixin:
             return None
         headers = {"Authorization": f"Bearer {api_key}"}
         clean_url = audio_download_url(self.s3_audio_url)
+        # Our own storage is fetched directly; a publisher's URL is not.
+        fetch = requests.get
         if clean_url is None:
             clean_url = self.clean_url(self.raw_audio_url)
+            fetch = safe_fetch.get
         tmp_path = None
         try:
-            with requests.get(clean_url, stream=True, timeout=300) as r:
+            with fetch(clean_url, stream=True, timeout=300) as r:
                 r.raise_for_status()
+                until = time.monotonic() + safe_fetch.AUDIO_DEADLINE
+                size = 0
                 with tempfile.NamedTemporaryFile(delete=False) as tmp:
-                    for chunk in r.iter_content(chunk_size=65536):
-                        tmp.write(chunk)
                     tmp_path = tmp.name
+                    for chunk in r.iter_content(chunk_size=65536):
+                        size += len(chunk)
+                        if (
+                            size > safe_fetch.MAX_AUDIO_BYTES
+                            or time.monotonic() > until
+                        ):
+                            raise safe_fetch.DownloadLimitExceeded(
+                                "Audio download is over its size or time limit"
+                            )
+                        tmp.write(chunk)
             file_size = os.path.getsize(tmp_path)
             max_chunk_size = 100 * 1024 * 1024  # 100MB
             if file_size > max_chunk_size:
