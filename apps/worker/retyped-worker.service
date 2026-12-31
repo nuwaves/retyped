@@ -9,6 +9,8 @@ Environment=RETYPED_WORKER_HOME=/opt/retyped-worker
 # The token stays in a root-only file; systemd hands the service a private copy.
 LoadCredential=token:/etc/retyped-worker/token
 CacheDirectory=retyped-worker
+# Finished transcripts that Retyped has not taken yet.
+StateDirectory=retyped-worker
 DynamicUser=yes
 Restart=always
 RestartSec=30
@@ -36,6 +38,13 @@ ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# Audio URLs come from podcast feeds. Whatever gets past the checks in the
+# script, the service can't reach this machine or the networks around it. The
+# exceptions are systemd-resolved's addresses; see the README if this machine
+# resolves names some other way.
+IPAddressDeny=0.0.0.0/8 127.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16
+IPAddressDeny=::/128 ::1/128 fc00::/7 fe80::/10
+IPAddressAllow=127.0.0.53 127.0.0.54
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

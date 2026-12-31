@@ -21,7 +21,15 @@ sudo chmod -R a+rX /opt/retyped-worker
 ```
 
 Put the token (the API server's `WORKER_API_TOKEN`) in
-`/etc/retyped-worker/token`, mode 600, owned by root. Then:
+`/etc/retyped-worker/token`, mode 600, owned by root. Type or paste it in an
+editor so it stays out of the shell history and scrollback:
+
+```bash
+sudo install -m 600 /dev/null /etc/retyped-worker/token
+sudoedit /etc/retyped-worker/token
+```
+
+Then:
 
 ```bash
 sudo install -m 644 retyped-worker.service /etc/systemd/system/
@@ -36,6 +44,33 @@ Check the model without touching the API:
 python3 -I /opt/retyped-worker/retyped_worker.py --self-test some-audio.mp3
 ```
 
+## Name resolution
+
+The service may not connect to loopback or private addresses, except
+127.0.0.53 and 127.0.0.54 (systemd-resolved). Check what this machine uses:
+
+```bash
+resolvectl status
+grep nameserver /etc/resolv.conf
+```
+
+If `resolv.conf` names another loopback or private address (a router, dnsmasq,
+Tailscale's 100.100.100.100), add it to `IPAddressAllow=` with
+`sudo systemctl edit retyped-worker`. Without that no audio host resolves, and
+the worker stops claiming after a few episodes. The same applies if the API URL
+is on a private network.
+
+## When things fail
+
+- A failure that may be this machine's (the model or ffmpeg broke, the disk is
+  full, several audio hosts in a row unreachable) releases the job without using
+  an attempt. After a self-test failure, or 3 such failures in a row, the worker
+  stops claiming, waits 5 minutes (doubling up to an hour) and runs a self-test
+  before going on.
+- A finished transcript is written to the state directory before it is sent, and
+  resent until Retyped accepts or refuses it, across restarts. At most 20 are
+  kept, 2 MB each, for 7 days.
+
 ## Settings (environment)
 
 | Variable | Default |
@@ -44,6 +79,7 @@ python3 -I /opt/retyped-worker/retyped_worker.py --self-test some-audio.mp3
 | `RETYPED_WORKER_TOKEN_FILE` | the systemd credential, else `/etc/retyped-worker/token` |
 | `RETYPED_WORKER_HOME` | the script's directory (`lib/`, `model.gguf`) |
 | `RETYPED_WORKER_CACHE` | `/var/cache/retyped-worker` |
+| `RETYPED_WORKER_STATE` | the systemd state directory, else `/var/lib/retyped-worker` |
 | `RETYPED_WORKER_PROCESSES` | `4` |
 | `RETYPED_WORKER_NAME` | the hostname |
 
@@ -57,6 +93,7 @@ The rest is in the admin's Constance settings:
 | `TRANSCRIPTION_MODE` | `batch` | `worker` sends queued episodes here |
 | `WORKER_GROQ_FALLBACK_HOURS` | 6 | then a new episode goes to Groq |
 | `WORKER_USER_REQUEST_FALLBACK_HOURS` | 1 | same, for a user's request |
+| `WORKER_FALLBACK_LEASE_GRACE_HOURS` | 2 | how far past that a transcription still running may go |
 | `WORKER_MAX_ATTEMPTS` | 3 | |
 | `WORKER_BACKLOG_ENABLED` | off | older episodes, newest first, never Groq |
 | `WORKER_BACKLOG_LLM_STEPS` | off | run the LLM steps after a backlog transcript |

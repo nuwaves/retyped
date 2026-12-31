@@ -12,6 +12,11 @@ Ensures
 - Downloads are capped in size and truncated ones are refused.
 - Audio is cut into contiguous chunks no longer than the limit, at quiet spots.
 - On stop, or a lost lease, the job is released or dropped; failures are reported.
+- A slow host can't outlast the download deadline or a cancel, at any stage.
+- ffmpeg is killed on cancel or at its time limit, even when it says nothing.
+- A broken worker stops claiming, without using up episodes' attempts, until
+  its self-test passes again.
+- A finished transcript is kept on disk until Retyped gives a verdict.
 
 Invariants
 - The API token is only sent to the API over https, never to audio hosts,
@@ -24,12 +29,16 @@ import io
 import itertools
 import os
 import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import wave
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -59,6 +68,8 @@ class FakeResponse:
 
     def read(self, size=-1):
         return self._body.read(size)
+
+    read1 = read
 
 
 class FakeNet:
@@ -238,19 +249,30 @@ class DecodeTest(unittest.TestCase):
 
 
 class FakeApi:
-    def __init__(self, renew_ok=True):
+    def __init__(self, renew_ok=True, submit=True):
         self.calls = []
         self.renew_ok = renew_ok
+        self.answer = submit
 
     def renew(self, job):
         return self.renew_ok
 
     def submit(self, job, segments, model):
         self.calls.append(("submit", segments))
-        return True
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
 
     def fail(self, job, error, release):
         self.calls.append(("fail", release))
+
+    @property
+    def submitted(self):
+        return [value for kind, value in self.calls if kind == "submit"]
+
+    @property
+    def failures(self):
+        return [value for kind, value in self.calls if kind == "fail"]
 
 
 class RunJobTest(unittest.TestCase):
@@ -319,6 +341,420 @@ class RunJobTest(unittest.TestCase):
             None, job={**self.job, "duration_seconds": 10**6}, download=never
         )
         self.assertEqual((result, calls), ("failed", [("fail", False)]))
+
+
+class DripServer:
+    """Sends `head`, then one byte every 50 ms, for as long as it is read."""
+
+    def __init__(self, head=b"", drip=b"x"):
+        self.head, self.drip = head, drip
+        self.done = threading.Event()
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen()
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        try:
+            client, _ = self.listener.accept()
+            with client:
+                client.sendall(self.head)
+                while not self.done.wait(0.05):
+                    client.sendall(self.drip)
+        except OSError:
+            pass
+
+    def close(self):
+        self.done.set()
+        self.listener.close()
+
+
+class SlowDripTest(unittest.TestCase):
+    HEAD = b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n"
+    TLS_RECORD = b"\x16\x03\x03\x40\x00"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def fetch(self, head, drip=b"x", tls=False, cancel=None):
+        server = DripServer(head, drip)
+        self.addCleanup(server.close)
+
+        class Local(w.PinnedConnection):
+            def wrap(self, sock):
+                return super().wrap(sock) if tls else sock
+
+        def connect(host, port, ip, timeout):
+            return Local(host, server.port, "127.0.0.1", timeout)
+
+        w.download(
+            "https://a.example/a.mp3",
+            os.path.join(self.dir, "audio"),
+            10**6,
+            resolver({"a.example": PUBLIC}),
+            connect,
+            cancel,
+        )
+
+    def assert_stops(self, error, **kwargs):
+        started = time.monotonic()
+        outcome = []
+
+        def run():
+            try:
+                self.fetch(**kwargs)
+            except Exception as e:
+                outcome.append(e)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), "still downloading")
+        self.assertIsInstance(outcome[0], error)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_deadline_during_tls_headers_and_body(self):
+        stages = {
+            "tls": {"head": self.TLS_RECORD, "tls": True},
+            "headers": {"head": b"HTTP/1.1 200 OK\r\nX: "},
+            "body": {"head": self.HEAD},
+            "body without a length": {"head": b"HTTP/1.0 200 OK\r\n\r\n"},
+        }
+        for stage, kwargs in stages.items():
+            with self.subTest(stage), mock.patch.object(w, "DOWNLOAD_DEADLINE", 0.5):
+                self.assert_stops(w.DownloadError, **kwargs)
+
+    def test_cancel_while_dripping(self):
+        cancel = threading.Event()
+        threading.Timer(0.5, cancel.set).start()
+        self.assert_stops(w.Cancelled, head=b"HTTP/1.1 200 OK\r\nX: ", cancel=cancel)
+
+
+class SilentFfmpegTest(unittest.TestCase):
+    """A decoder that hangs without writing anything."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        fake = os.path.join(self.dir, "ffmpeg")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\nexec sleep 30\n")
+        os.chmod(fake, 0o755)
+        path = self.dir + os.pathsep + os.environ["PATH"]
+        patcher = mock.patch.dict(os.environ, {"PATH": path})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def decode(self, cancel=None):
+        started = time.monotonic()
+        try:
+            with w.decoded("x", cancel) as stream:
+                list(w.chunks(stream))
+        finally:
+            self.assertLess(time.monotonic() - started, 5)
+
+    def test_killed_on_cancel(self):
+        cancel = threading.Event()
+        threading.Timer(0.3, cancel.set).start()
+        with self.assertRaises(w.Cancelled):
+            self.decode(cancel)
+
+    def test_killed_at_the_time_limit(self):
+        with mock.patch.object(w, "FFMPEG_LIMIT", 0.3):
+            with self.assertRaises(w.AudioError):
+                self.decode()
+
+    def test_stderr_is_discarded(self):
+        with mock.patch.object(w, "FFMPEG_LIMIT", 0.1):
+            with mock.patch.object(
+                subprocess, "Popen", wraps=subprocess.Popen
+            ) as popen:
+                with self.assertRaises(w.AudioError):
+                    self.decode()
+        self.assertEqual(popen.call_args.kwargs["stderr"], subprocess.DEVNULL)
+
+
+class Queue:
+    """Retyped as work() sees it."""
+
+    def __init__(self, stop, jobs=50, hosts=1):
+        self.stop = stop
+        self.waiting = [
+            {
+                "job_id": n,
+                "lease_id": f"lease-{n}",
+                "episode_id": n,
+                "kind": "queued",
+                "audio_url": f"https://h{n % hosts}.example/a.mp3",
+            }
+            for n in range(1, jobs + 1)
+        ]
+        self.claims = 0
+        self.reports = []
+        self.submitted = []
+
+    def claim(self):
+        self.claims += 1
+        if not self.waiting or self.claims > 60:
+            self.stop.set()
+            return None
+        return dict(self.waiting[0])
+
+    def renew(self, job):
+        return True
+
+    def fail(self, job, error, release):
+        self.reports.append((job["episode_id"], release))
+        if not release:
+            self.waiting.pop(0)
+        return True
+
+    def submit(self, job, segments, model):
+        self.submitted.append(job["episode_id"])
+        self.waiting.pop(0)
+        return True
+
+
+class Pauses(threading.Event):
+    """A stop event that records waits instead of sleeping."""
+
+    def __init__(self, limit=8):
+        super().__init__()
+        self.waits, self.limit = [], limit
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if len(self.waits) >= self.limit:
+            self.set()
+        return self.is_set()
+
+
+class Model:
+    def __init__(self, behaviour):
+        self.behaviour = behaviour
+        self.self_tests = 0
+
+    def transcribe(self, path, cancel):
+        testing = path.endswith("self-test.wav")
+        self.self_tests += testing
+        return self.behaviour(testing, self)
+
+    def close(self, kill=False):
+        pass
+
+
+GOOD = [{"start": 0, "end": 1, "text": "hello"}]
+
+
+def fake_download(url, path, max_bytes, cancel=None):
+    Path(path).write_bytes(b"audio")
+
+
+class BreakerTest(unittest.TestCase):
+    def setUp(self):
+        self.cache = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.cache)
+
+    def work(self, api, model, stop, download=fake_download):
+        with mock.patch.object(w, "MIN_FREE_BYTES", 0):
+            with mock.patch.object(w, "download", download):
+                w.work(api, model, self.cache, stop)
+
+    def test_broken_model_stops_claiming_and_burns_no_attempt(self):
+        def broken(testing, model):
+            raise w.ModelError("the model process crashed or hung")
+
+        stop = Pauses()
+        api = Queue(stop)
+        self.work(api, Model(broken), stop)
+        self.assertEqual(api.claims, 1)
+        self.assertEqual(api.reports, [(1, True)])
+        self.assertEqual(stop.waits[:3], [300, 600, 1200])
+
+    def test_resumes_after_a_passing_self_test(self):
+        def recovers(testing, model):
+            if model.self_tests < 3:
+                raise OSError("no memory")
+            return GOOD
+
+        stop = Pauses()
+        api = Queue(stop, jobs=2)
+        self.work(api, Model(recovers), stop)
+        self.assertEqual(api.submitted, [1, 2])
+        self.assertEqual(api.reports, [(1, True)])
+
+    def test_three_failures_in_a_row_pause_even_if_the_self_test_passes(self):
+        def silent(testing, model):
+            return []
+
+        stop = Pauses(limit=1)
+        api = Queue(stop)
+        self.work(api, Model(silent), stop)
+        self.assertEqual(api.claims, 3)
+        self.assertEqual(api.reports, [(1, True)] * 3)
+
+    def test_an_episode_that_keeps_failing_is_given_up_on(self):
+        def poison(testing, model):
+            if testing or model.good:
+                return GOOD
+            raise w.ModelError("the model process crashed or hung")
+
+        model = Model(poison)
+        model.good = False
+        stop = Pauses()
+        api = Queue(stop, jobs=2)
+        api.fail_real = api.fail
+
+        def fail(job, error, release):
+            api.fail_real(job, error, release)
+            model.good = not release
+
+        api.fail = fail
+        self.work(api, model, stop)
+        self.assertEqual(api.reports, [(1, True)] * 3 + [(1, False)])
+        self.assertEqual(api.submitted, [2])
+
+    def test_bad_audio_is_the_audios_fault(self):
+        def undecodable(testing, model):
+            if testing:
+                return []
+            raise w.AudioError("ffmpeg could not decode the audio")
+
+        stop = Pauses(limit=100)
+        api = Queue(stop, jobs=5)
+        self.work(api, Model(undecodable), stop)
+        self.assertEqual(api.reports, [(n, False) for n in range(1, 6)])
+
+    def test_undecodable_because_ffmpeg_is_broken(self):
+        def no_ffmpeg(testing, model):
+            raise w.AudioError("ffmpeg could not decode the audio")
+
+        stop = Pauses(limit=2)
+        api = Queue(stop)
+        self.work(api, Model(no_ffmpeg), stop)
+        self.assertEqual((api.claims, api.reports), (1, [(1, True)]))
+
+    def test_unreachable_audio_hosts(self):
+        def offline(url, path, max_bytes, cancel=None):
+            raise w.NetworkError("download failed: OSError")
+
+        for hosts, claims, released in ((50, 3, 1), (1, 50, 0)):
+            with self.subTest(hosts=hosts):
+                stop = Pauses(limit=3 if hosts > 1 else 100)
+                api = Queue(stop, hosts=hosts)
+                if hosts == 1:
+                    stop.wait = lambda timeout=None, stop=stop: stop.is_set()
+                self.work(api, Model(lambda *_: GOOD), stop, offline)
+                self.assertEqual(sum(r for _, r in api.reports), released)
+                self.assertEqual(len(api.reports), claims)
+
+    def test_a_disk_that_cannot_be_written_is_not_the_audios_fault(self):
+        response = FakeResponse(body=b"audio")
+        with self.assertRaises(w.WorkerFault):
+            w._save(response, "/dev/full", 100, time.monotonic() + 5, None)
+
+
+class OutboxTest(unittest.TestCase):
+    JOB = {
+        "job_id": 7,
+        "lease_id": "abc",
+        "episode_id": 70,
+        "audio_url": "https://a.example/a.mp3",
+        "kind": "queued",
+    }
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.outbox = w.Outbox(self.dir)
+
+    def run_job(self, api, stop=None):
+        return w.run_job(
+            api,
+            dict(self.JOB),
+            lambda path, cancel: GOOD,
+            self.dir,
+            stop or Pauses(limit=100),
+            download=fake_download,
+            outbox=self.outbox,
+        )
+
+    def test_an_outage_keeps_the_transcript_across_a_restart(self):
+        api = FakeApi(submit=w.Unreachable("down"))
+        self.assertEqual(self.run_job(api), "saved")
+        self.assertEqual(api.failures, [])
+        api = FakeApi()
+        w.flush(api, w.Outbox(self.dir))
+        self.assertEqual(api.submitted, [GOOD])
+        self.assertEqual(w.Outbox(self.dir).items(), [])
+
+    def test_stopping_saves_rather_than_releases(self):
+        stop = Pauses(limit=1)
+        api = FakeApi(submit=w.Unreachable("down"))
+        self.assertEqual(self.run_job(api, stop), "saved")
+        self.assertEqual(api.failures, [])
+        self.assertEqual(len(self.outbox.items()), 1)
+
+    def test_verdicts(self):
+        for answer, kept, failures in (
+            (True, 0, 0),
+            (False, 0, 0),
+            (w.ApiError(400), 0, 1),
+            (w.ApiError(401), 1, 0),
+            (w.Unreachable("down"), 1, 0),
+        ):
+            with self.subTest(answer=str(answer)):
+                self.outbox.save(self.JOB, GOOD)
+                api = FakeApi(submit=answer)
+                w.flush(api, self.outbox)
+                self.assertEqual(len(self.outbox.items()), kept)
+                self.assertEqual(len(api.failures), failures)
+                self.outbox.remove(7)
+
+    def test_bounded_and_private(self):
+        with mock.patch.object(w, "MAX_SAVED", 3):
+            for n in range(5):
+                self.assertTrue(self.outbox.save({**self.JOB, "job_id": n}, GOOD))
+        self.assertEqual([i["job"]["job_id"] for i in self.outbox.items()], [2, 3, 4])
+        for name in os.listdir(self.dir):
+            mode = os.stat(os.path.join(self.dir, name)).st_mode
+            self.assertEqual(mode & 0o077, 0)
+        with mock.patch.object(w, "MAX_SAVED_BYTES", 10):
+            self.assertFalse(self.outbox.save(self.JOB, GOOD))
+
+    def test_junk_and_old_files_are_dropped(self):
+        Path(self.dir, "1.json").write_text("{not json")
+        Path(self.dir, "2.json.tmp").write_text("half")
+        Path(self.dir, "notes.txt").write_text("not ours")
+        self.outbox.save(self.JOB, GOOD)
+        with mock.patch.object(w, "MAX_SAVED_AGE", -1):
+            self.assertEqual(self.outbox.items(), [])
+        self.assertEqual(os.listdir(self.dir), ["notes.txt"])
+
+    def test_a_saved_episode_claimed_again_is_not_transcribed_again(self):
+        self.outbox.save(self.JOB, GOOD)
+        stop = Pauses()
+        api = Queue(stop, jobs=1)
+        api.waiting[0].update(episode_id=70, job_id=7, lease_id="new")
+        real, seen = api.submit, []
+
+        def submit(job, segments, model):
+            seen.append(job["lease_id"])
+            if job["lease_id"] != "new":
+                raise w.ApiError(429)
+            return real(job, segments, model)
+
+        api.submit = submit
+
+        def never(testing, model):
+            raise AssertionError("transcribed again")
+
+        with mock.patch.object(w, "MIN_FREE_BYTES", 0):
+            w.work(api, Model(never), self.dir, stop, outbox=self.outbox)
+        self.assertEqual(seen, ["abc", "new"])
+        self.assertEqual(self.outbox.items(), [])
 
 
 class TokenTest(unittest.TestCase):

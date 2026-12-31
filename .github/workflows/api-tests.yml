@@ -6,12 +6,14 @@ on:
       - main
     paths:
       - apps/api/**
+      - apps/worker/**
       - .github/workflows/api-*.yml
   pull_request:
     branches:
       - main
     paths:
       - apps/api/**
+      - apps/worker/**
       - .github/workflows/api-*.yml
   # Called by the deploy workflow so deploys wait for tests.
   workflow_call:

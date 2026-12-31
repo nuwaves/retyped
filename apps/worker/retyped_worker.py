@@ -8,6 +8,10 @@ they are treated as hostile: public addresses only (checked again after every
 redirect, and the checked address is the one connected to), bounded size and
 length, and ffmpeg limited to plain audio formats on a local file.
 
+A finished transcript is kept in the state directory until Retyped has given a
+verdict, and a worker that keeps failing stops claiming until it passes its own
+self-test.
+
 Standard library only, plus ffmpeg and the wheels fetch_deps.py installs.
 """
 
@@ -32,7 +36,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections import deque, namedtuple
+import wave
+from collections import Counter, deque, namedtuple
 from concurrent import futures
 from concurrent.futures.process import BrokenProcessPool
 from urllib.parse import quote, urljoin, urlsplit
@@ -55,6 +60,17 @@ CHUNK_TIMEOUT = 10 * 60
 RENEW_SECONDS = 5 * 60
 POLL_SECONDS = 60
 AUDIO_FORMATS = "mp3,aac,mov,ogg,wav,flac,matroska"
+FFMPEG_LIMIT = 4 * 60 * 60
+# Failures in a row that may be ours before we stop claiming.
+BREAKER_FAILURES = 3
+# Failures of one episode, with the self-test passing, before we blame it.
+EPISODE_FAILURES = 4
+BREAKER_SECONDS = 5 * 60
+BREAKER_MAX_SECONDS = 60 * 60
+# Finished transcripts waiting for Retyped. The size is the server's body limit.
+MAX_SAVED = 20
+MAX_SAVED_BYTES = 2_000_000
+MAX_SAVED_AGE = 7 * 24 * 60 * 60
 
 
 class DownloadError(Exception):
@@ -65,8 +81,24 @@ class Refused(DownloadError):
     """A URL we will not fetch."""
 
 
+class NetworkError(DownloadError):
+    """The connection failed. One host's fault, or our own network's."""
+
+
 class AudioError(Exception):
     pass
+
+
+class NoSpeech(AudioError):
+    pass
+
+
+class ModelError(Exception):
+    pass
+
+
+class WorkerFault(Exception):
+    """This machine's fault, whatever the episode."""
 
 
 class Cancelled(Exception):
@@ -120,7 +152,7 @@ def check_url(url, resolve=socket.getaddrinfo):
     try:
         found = resolve(parts.hostname, port, type=socket.SOCK_STREAM)
     except (OSError, UnicodeError):
-        raise DownloadError("could not resolve the audio host") from None
+        raise NetworkError("could not resolve the audio host") from None
     addresses = [info[4][0] for info in found]
     if not addresses or not all(is_public(a) for a in addresses):
         raise Refused("the audio host is not a public address")
@@ -138,10 +170,78 @@ class PinnedConnection(http.client.HTTPSConnection):
         self.tls = ssl.create_default_context()
         super().__init__(host, port, timeout=timeout, context=self.tls)
         self.ip = ip
+        self.guard = None
 
     def connect(self):
-        sock = socket.create_connection((self.ip, self.port), self.timeout)
-        self.sock = self.tls.wrap_socket(sock, server_hostname=self.host)
+        family = socket.AF_INET6 if ":" in self.ip else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout)
+            # A second handle on the socket, so abort() reaches it at any stage:
+            # connecting, handshaking or reading.
+            self.guard = sock.dup()
+            sock.connect((self.ip, self.port))
+            self.sock = self.wrap(sock)
+        except BaseException:
+            sock.close()
+            raise
+
+    def wrap(self, sock):
+        tls = self.tls.wrap_socket(
+            sock, server_hostname=self.host, do_handshake_on_connect=False
+        )
+        tls.do_handshake()
+        return tls
+
+    def abort(self):
+        """Wake whoever is blocked on the socket. Safe from another thread."""
+        if self.guard is not None:
+            with contextlib.suppress(OSError):
+                self.guard.shutdown(socket.SHUT_RDWR)
+
+    def release(self):
+        if self.guard is not None:
+            self.guard.close()
+
+
+def _stopped(deadline, cancel):
+    """Why a download has to stop now, if it does."""
+    if cancel is not None and cancel.is_set():
+        return Cancelled()
+    if time.monotonic() > deadline:
+        return DownloadError("download took too long")
+    return None
+
+
+@contextlib.contextmanager
+def _guarded(connection, deadline, cancel):
+    """
+    Cut the connection at the deadline or on cancel. A socket timeout alone
+    lets a host that drips a byte at a time hold one read forever.
+    """
+    done = threading.Event()
+    abort = getattr(connection, "abort", lambda: None)
+
+    def watch():
+        while not done.wait(0.1):
+            if _stopped(deadline, cancel):
+                abort()
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        try:
+            yield
+        except Exception as e:
+            raise (_stopped(deadline, cancel) or e) from None
+        # A cut connection can look like the end of the file.
+        if reason := _stopped(deadline, cancel):
+            raise reason
+    finally:
+        done.set()
+        watcher.join()
+        connection.close()
+        getattr(connection, "release", lambda: None)()
 
 
 def download(
@@ -156,28 +256,29 @@ def download(
     for _ in range(MAX_REDIRECTS + 1):
         target = check_url(url, resolve)
         connection = connect(target.host, target.port, target.ip, 60)
-        try:
-            connection.request(
-                "GET",
-                target.path,
-                headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
-            )
-            response = connection.getresponse()
-            if response.status in (301, 302, 303, 307, 308):
-                location = response.getheader("Location")
-                if not location:
-                    raise DownloadError("redirect without a location")
-                host = f"[{target.host}]" if ":" in target.host else target.host
-                url = urljoin(f"https://{host}:{target.port}{target.path}", location)
-                continue
-            if response.status != 200:
-                raise DownloadError(f"audio host answered {response.status}")
-            _save(response, dest, max_bytes, deadline, cancel)
-            return
-        except (OSError, http.client.HTTPException) as e:
-            raise DownloadError(f"download failed: {type(e).__name__}") from None
-        finally:
-            connection.close()
+        with _guarded(connection, deadline, cancel):
+            try:
+                connection.request(
+                    "GET",
+                    target.path,
+                    headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
+                )
+                response = connection.getresponse()
+                if response.status in (301, 302, 303, 307, 308):
+                    location = response.getheader("Location")
+                    if not location:
+                        raise DownloadError("redirect without a location")
+                    host = f"[{target.host}]" if ":" in target.host else target.host
+                    url = urljoin(
+                        f"https://{host}:{target.port}{target.path}", location
+                    )
+                    continue
+                if response.status != 200:
+                    raise DownloadError(f"audio host answered {response.status}")
+                _save(response, dest, max_bytes, deadline, cancel)
+            except (OSError, http.client.HTTPException) as e:
+                raise NetworkError(f"download failed: {type(e).__name__}") from None
+        return
     raise DownloadError("too many redirects")
 
 
@@ -189,63 +290,99 @@ def _save(response, dest, max_bytes, deadline, cancel):
     if length > max_bytes:
         raise DownloadError("audio is too large")
     total = 0
-    with open(dest, "wb") as out:
-        while block := response.read(1 << 16):
-            total += len(block)
-            if total > max_bytes:
-                raise DownloadError("audio is too large")
-            if time.monotonic() > deadline:
-                raise DownloadError("download took too long")
-            if cancel is not None and cancel.is_set():
-                raise Cancelled()
-            out.write(block)
+    try:
+        with open(dest, "wb") as out:
+            while block := _read(response):
+                total += len(block)
+                if total > max_bytes:
+                    raise DownloadError("audio is too large")
+                if reason := _stopped(deadline, cancel):
+                    raise reason
+                out.write(block)
+    except OSError as e:
+        raise WorkerFault(f"could not write the audio: {type(e).__name__}") from None
     if not total or total < length:
-        raise DownloadError("download was cut short")
+        raise NetworkError("download was cut short")
+
+
+def _read(response):
+    try:
+        # read1 returns what has arrived; read would wait to fill the block.
+        return response.read1(1 << 16)
+    except (OSError, http.client.HTTPException) as e:
+        raise NetworkError(f"download failed: {type(e).__name__}") from None
 
 
 # Audio
 
 
 @contextlib.contextmanager
-def decoded(path):
+def decoded(path, cancel=None):
     """A stream of 16 kHz mono float32 samples of the audio file."""
-    with tempfile.TemporaryFile() as errors:
-        process = subprocess.Popen(
-            [
-                "ffmpeg",
-                "-nostdin",
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-format_whitelist",
-                AUDIO_FORMATS,
-                "-i",
-                "file:" + path,
-                "-vn",
-                "-ac",
-                "1",
-                "-ar",
-                str(RATE),
-                "-t",
-                str(MAX_DURATION + 1),
-                "-f",
-                "f32le",
-                "pipe:1",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=errors,
-        )
+    process = subprocess.Popen(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            AUDIO_FORMATS,
+            "-i",
+            "file:" + path,
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            str(RATE),
+            "-t",
+            str(MAX_DURATION + 1),
+            "-f",
+            "f32le",
+            "pipe:1",
+        ],
+        stdout=subprocess.PIPE,
+        # A hostile file can make it print without end.
+        stderr=subprocess.DEVNULL,
+    )
+    done, killed = threading.Event(), []
+
+    def watch():
+        # It may hang without writing anything, so nothing reading the stream
+        # would ever get to check.
+        deadline = time.monotonic() + FFMPEG_LIMIT
+        while not done.wait(0.1):
+            if cancel is not None and cancel.is_set():
+                killed.append(Cancelled())
+            elif time.monotonic() > deadline:
+                killed.append(AudioError("decoding took too long"))
+            else:
+                continue
+            process.kill()
+            return
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
         try:
             yield process.stdout
             process.stdout.read()
-            if process.wait(60):
-                raise AudioError("ffmpeg could not decode the audio")
-        finally:
-            if process.poll() is None:
-                process.kill()
-            process.stdout.close()
-            process.wait()
+            failed = process.wait(60)
+        except Exception as e:
+            raise (killed[0] if killed else e) from None
+        # A killed decoder's output ends early; never take it for the whole file.
+        if killed:
+            raise killed[0]
+        if failed:
+            raise AudioError("ffmpeg could not decode the audio")
+    finally:
+        done.set()
+        watcher.join()
+        if process.poll() is None:
+            process.kill()
+        process.stdout.close()
+        process.wait()
 
 
 def _quietest(samples, low, high):
@@ -324,7 +461,7 @@ class Engine:
             )
         segments, waiting = [], deque()
         try:
-            with decoded(path) as stream:
+            with decoded(path, cancel) as stream:
                 for start, end, samples in chunks(stream):
                     if cancel.is_set():
                         raise Cancelled()
@@ -337,7 +474,7 @@ class Engine:
                 self._collect(waiting.popleft(), segments, cancel)
         except (BrokenProcessPool, futures.TimeoutError):
             self.close(kill=True)
-            raise AudioError("the model process crashed or hung") from None
+            raise ModelError("the model process crashed or hung") from None
         except BaseException:
             for _, _, future in waiting:
                 future.cancel()
@@ -453,18 +590,165 @@ def _report(api, job, error, release):
         log.warning("Could not report to Retyped (the lease will expire): %s", e)
 
 
+class Outbox:
+    """Finished transcripts on disk, until Retyped has given a verdict."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+
+    def _path(self, job_id):
+        return os.path.join(self.directory, f"{int(job_id)}.json")
+
+    def save(self, job, segments):
+        """True once the transcript would survive a crash or power cut."""
+        kept = {key: job.get(key) for key in ("job_id", "lease_id", "episode_id")}
+        data = json.dumps(
+            {"job": kept, "segments": segments, "saved_at": time.time()}
+        ).encode("utf-8")
+        if len(data) > MAX_SAVED_BYTES:
+            log.error("Transcript too large to keep (%d bytes)", len(data))
+            return False
+        try:
+            path = self._path(job["job_id"])
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            with os.fdopen(os.open(path + ".tmp", flags, 0o600), "wb") as out:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(path + ".tmp", path)
+            directory = os.open(self.directory, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError as e:
+            log.error("Could not keep the transcript: %s", e)
+            return False
+        for item in self.items()[:-MAX_SAVED]:
+            log.error("Too many unsent transcripts; dropping the oldest")
+            self.remove(item["job"]["job_id"])
+        return True
+
+    def items(self):
+        """Oldest first. Drops half-written, unreadable and expired files."""
+        found = []
+        for name in os.listdir(self.directory):
+            if not re.fullmatch(r"\d+\.json(\.tmp)?", name):
+                continue
+            path = os.path.join(self.directory, name)
+            try:
+                with open(path, "rb") as f:
+                    item = json.loads(f.read(MAX_SAVED_BYTES + 1))
+                int(item["job"]["job_id"])
+                fresh = time.time() - item["saved_at"] <= MAX_SAVED_AGE
+                if name.endswith(".json") and item["segments"] and fresh:
+                    found.append(item)
+                    continue
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            log.warning("Dropping unsent file %s", name)
+            with contextlib.suppress(OSError):
+                os.remove(path)
+        return sorted(found, key=lambda item: item["saved_at"])
+
+    def remove(self, job_id):
+        with contextlib.suppress(OSError):
+            os.remove(self._path(job_id))
+
+
+class Health:
+    """Tells a broken worker from bad audio."""
+
+    def __init__(self, self_test=None):
+        self.self_test = self_test
+        self.failures = Counter()
+        self.streak = 0
+        self.hosts = set()
+        self.tripped = False
+        self.pause = BREAKER_SECONDS
+
+    def succeeded(self):
+        self.streak = 0
+        self.hosts.clear()
+        self.pause = BREAKER_SECONDS
+
+    def judge(self, job, error):
+        """
+        True to release the job without using an attempt (the fault is, or may
+        be, ours); False to report it as the episode's failure.
+        """
+        if isinstance(error, WorkerFault):
+            self.tripped = True
+            return True
+        if isinstance(error, NetworkError):
+            # One host failing is its problem; several in a row may be ours.
+            self.hosts.add(urlsplit(job.get("audio_url", "")).hostname)
+            if len(self.hosts) < BREAKER_FAILURES:
+                return False
+            self.tripped = True
+            return True
+        # Anything else means the download itself got through.
+        self.hosts.clear()
+        if isinstance(error, DownloadError) or self.self_test is None:
+            return False
+        if not self.self_test():
+            self.tripped = True
+            return True
+        if isinstance(error, AudioError) and not isinstance(error, NoSpeech):
+            return False
+        # The self-test passes, but this kind of failure could still be ours.
+        episode = job.get("episode_id")
+        self.failures[episode] += 1
+        self.streak += 1
+        if self.failures[episode] >= EPISODE_FAILURES:
+            del self.failures[episode]
+            return False
+        if self.streak >= BREAKER_FAILURES:
+            self.tripped = True
+        return True
+
+
+def self_test(engine, cache):
+    """Whether decoding and the model still work, on two seconds of tone."""
+    path = os.path.join(cache, "self-test.wav")
+    try:
+        tone = array.array("h", ([8000] * 20 + [-8000] * 20) * (2 * RATE // 40))
+        with wave.open(path, "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(RATE)
+            out.writeframes(tone.tobytes())
+        engine.transcribe(path, threading.Event())
+        return True
+    except Exception as e:
+        log.error("Self-test failed: %s: %s", type(e).__name__, e)
+        return False
+
+
+def _fetch(*args, **kwargs):
+    download(*args, **kwargs)
+
+
 def run_job(
     api,
     job,
     transcribe,
     cache,
     stop,
-    download=download,
+    download=_fetch,
     renew_every=RENEW_SECONDS,
+    outbox=None,
+    health=None,
+    segments=None,
 ):
-    """Returns "submitted", "released", "failed" or "lost"."""
+    """
+    Returns "submitted", "saved" (to send later), "released", "failed" or
+    "lost". segments: an already finished transcript of this episode.
+    """
+    health = health or Health()
     duration = job.get("duration_seconds")
-    if duration and duration > MAX_DURATION:
+    if segments is None and duration and duration > MAX_DURATION:
         _report(api, job, "episode is too long for this worker", False)
         return "failed"
 
@@ -485,12 +769,14 @@ def run_job(
     keeper.start()
     try:
         try:
-            with tempfile.TemporaryDirectory(prefix="job-", dir=cache) as directory:
-                path = os.path.join(directory, "audio")
-                download(job["audio_url"], path, MAX_BYTES, cancel=cancel)
-                segments = transcribe(path, cancel)
-            if not segments:
-                raise AudioError("no speech found")
+            if segments is None:
+                with tempfile.TemporaryDirectory(prefix="job-", dir=cache) as directory:
+                    path = os.path.join(directory, "audio")
+                    download(job["audio_url"], path, MAX_BYTES, cancel=cancel)
+                    segments = transcribe(path, cancel)
+                if not segments:
+                    raise NoSpeech("no speech found")
+                health.succeeded()
         except Exception as e:
             if lost.is_set():
                 return "lost"
@@ -500,34 +786,86 @@ def run_job(
             # URLs can carry signatures; keep them out of logs and reports.
             error = re.sub(r"https?://\S+", "<url>", f"{type(e).__name__}: {e}")
             log.error("Episode %s failed: %s", job.get("episode_id"), error)
-            _report(api, job, error[:1000], False)
-            return "failed"
-        return _send(api, job, segments, stop)
+            release = health.judge(job, e)
+            _report(api, job, error[:1000], release)
+            return "released" if release else "failed"
+        # Saved before the first try, so a crash or power cut can't lose it.
+        if outbox is not None and not outbox.save(job, segments):
+            outbox = None
+        return _send(api, job, segments, stop, outbox)
     finally:
         done.set()
         keeper.join(5)
 
 
-def _send(api, job, segments, stop):
+def _deliver(api, job, segments, outbox):
+    """
+    One try at submitting. Returns "submitted", "lost" or "failed" (final),
+    "kept" (refused for now) or None (unreachable).
+    """
+    try:
+        accepted = api.submit(job, segments, MODEL_NAME)
+        outcome = "submitted" if accepted else "lost"
+    except Unreachable as e:
+        log.warning("Could not submit: %s", e)
+        return None
+    except ApiError as e:
+        # A bad token or URL says nothing about the transcript.
+        if outbox is not None and e.status not in (400, 413):
+            log.error("Could not submit, keeping the transcript: %s", e)
+            return "kept"
+        _report(api, job, str(e), False)
+        outcome = "failed"
+    if outbox is not None:
+        outbox.remove(job["job_id"])
+    return outcome
+
+
+def _send(api, job, segments, stop, outbox=None):
     # Submitting is idempotent, so retry until Retyped has answered.
     for delay in (0, 10, 30, 60, 120, 300):
         stopping = stop.wait(delay) if delay else False
-        try:
-            return "submitted" if api.submit(job, segments, MODEL_NAME) else "lost"
-        except Unreachable as e:
-            log.warning("Could not submit: %s", e)
-        except ApiError as e:
-            _report(api, job, str(e), False)
-            return "failed"
+        outcome = _deliver(api, job, segments, outbox)
+        if outcome == "kept":
+            return "saved"
+        if outcome:
+            return outcome
         if stopping:
             break
+    if outbox is not None:
+        # Not released: releasing would give up the lease we submit under.
+        return "saved"
     _report(api, job, "could not submit", True)
     return "released"
 
 
-def work(api, engine, cache, stop):
+def flush(api, outbox):
+    """Send what earlier jobs, or an earlier run, could not."""
+    for item in outbox.items():
+        outcome = _deliver(api, item["job"], item["segments"], outbox)
+        if outcome is None:
+            return
+        log.info("Saved episode %s: %s", item["job"].get("episode_id"), outcome)
+
+
+def work(api, engine, cache, stop, outbox=None):
     backoff = POLL_SECONDS
+    health = Health(lambda: self_test(engine, cache))
     while not stop.is_set():
+        if outbox is not None:
+            flush(api, outbox)
+        if health.tripped:
+            engine.close(kill=True)
+            log.error(
+                "This worker looks broken; not claiming for %d s, then testing",
+                health.pause,
+            )
+            stop.wait(health.pause)
+            health.pause = min(health.pause * 2, BREAKER_MAX_SECONDS)
+            if not stop.is_set() and health.self_test():
+                log.info("Self-test passed; claiming again")
+                health.tripped = False
+            continue
         if shutil.disk_usage(cache).free < MIN_FREE_BYTES:
             log.error("Less than %d GB free; waiting", MIN_FREE_BYTES // 1024**3)
             stop.wait(600)
@@ -551,7 +889,27 @@ def work(api, engine, cache, stop):
             continue
         log.info("Episode %s (%s)", job.get("episode_id"), job.get("kind"))
         started = time.monotonic()
-        outcome = run_job(api, job, engine.transcribe, cache, stop)
+        # Claimed again before its saved transcript got through: send that one.
+        saved = next(
+            (
+                item
+                for item in (outbox.items() if outbox is not None else [])
+                if item["job"].get("episode_id") == job.get("episode_id")
+            ),
+            None,
+        )
+        outcome = run_job(
+            api,
+            job,
+            engine.transcribe,
+            cache,
+            stop,
+            outbox=outbox,
+            health=health,
+            segments=saved and saved["segments"],
+        )
+        if saved and saved["job"]["job_id"] != job["job_id"]:
+            outbox.remove(saved["job"]["job_id"])
         log.info(
             "Episode %s %s after %.0f s",
             job.get("episode_id"),
@@ -626,13 +984,16 @@ def main():
         if name.startswith("job-"):
             shutil.rmtree(os.path.join(cache, name), ignore_errors=True)
 
+    state = os.environ.get("RETYPED_WORKER_STATE") or os.environ.get("STATE_DIRECTORY")
+    outbox = Outbox(state or "/var/lib/retyped-worker")
+
     stop = threading.Event()
     for number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(number, lambda *_: stop.set())
     with contextlib.suppress(OSError):
         os.nice(10)
     try:
-        work(api, engine, cache, stop)
+        work(api, engine, cache, stop, outbox)
     finally:
         engine.close(kill=True)
 
