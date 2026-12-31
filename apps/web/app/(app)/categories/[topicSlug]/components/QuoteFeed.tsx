@@ -8,7 +8,8 @@ import { faQuoteLeft } from '@/app/_lib/icons';
 import LoadingSpinner from '@/app/_components/common/LoadingSpinner';
 import InfiniteScrollTrigger from '@/app/_components/common/InfiniteScrollTrigger';
 import { useInfiniteScroll } from '@/app/_hooks/useInfiniteScroll';
-import { TopicQuote, PaginatedResponse } from '@/app/_types';
+import { appendNew, fetchTopicPage } from '@/app/_lib/topicPages';
+import { TopicQuote } from '@/app/_types';
 
 const LOAD_MORE_LIMIT = 20;
 
@@ -23,20 +24,17 @@ export default function QuoteFeed({ topicSlug, initialQuotes, totalCount }: Quot
   const [offset, setOffset] = useState(initialQuotes.length);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState(false);
-  const hasMore = quotes.length < totalCount;
+  const [hasMore, setHasMore] = useState(initialQuotes.length < totalCount);
 
   const loadMore = useCallback(async () => {
     if (isLoading || !hasMore) return;
     setIsLoading(true);
     setError(false);
     try {
-      const res = await fetch(
-        `/api/proxy/api/v1/topics/${topicSlug}/quotes/?limit=${LOAD_MORE_LIMIT}&offset=${offset}`
-      );
-      if (!res.ok) throw new Error('Failed to fetch');
-      const data: PaginatedResponse<TopicQuote> = await res.json();
-      setQuotes((prev) => [...prev, ...data.results]);
+      const data = await fetchTopicPage<TopicQuote>(topicSlug, 'quotes', LOAD_MORE_LIMIT, offset);
+      setQuotes((prev) => appendNew(prev, data.results));
       setOffset((prev) => prev + data.results.length);
+      setHasMore(data.next !== null);
     } catch {
       setError(true);
     } finally {
@@ -55,12 +53,17 @@ export default function QuoteFeed({ topicSlug, initialQuotes, totalCount }: Quot
       ))}
 
       {error && (
-        <p className="text-center text-red-500 py-4 text-sm">Failed to load more quotes.</p>
+        <p className="text-center text-red-500 py-4 text-sm">
+          Failed to load more quotes.{' '}
+          <button type="button" onClick={loadMore} className="underline cursor-pointer">
+            Try again
+          </button>
+        </p>
       )}
 
       {isLoading && <LoadingSpinner />}
 
-      {hasMore && !isLoading && <InfiniteScrollTrigger triggerRef={ref} />}
+      {hasMore && !isLoading && !error && <InfiniteScrollTrigger triggerRef={ref} />}
 
       {!hasMore && quotes.length > 0 && (
         <p className="text-center text-gray-400 text-sm py-6">No more quotes</p>

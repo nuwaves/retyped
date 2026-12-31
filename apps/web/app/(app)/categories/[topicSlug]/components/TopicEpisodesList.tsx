@@ -5,7 +5,8 @@ import EpisodeListItem from '@/app/(app)/shows/[showSlug]/components/EpisodeList
 import LoadingSpinner from '@/app/_components/common/LoadingSpinner';
 import InfiniteScrollTrigger from '@/app/_components/common/InfiniteScrollTrigger';
 import { useInfiniteScroll } from '@/app/_hooks/useInfiniteScroll';
-import { Episode, PaginatedResponse } from '@/app/_types';
+import { appendNew, fetchTopicPage } from '@/app/_lib/topicPages';
+import { Episode } from '@/app/_types';
 
 const LOAD_MORE_LIMIT = 20;
 
@@ -20,20 +21,17 @@ export default function TopicEpisodesList({ topicSlug, initialEpisodes, totalCou
   const [offset, setOffset] = useState(initialEpisodes.length);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState(false);
-  const hasMore = episodes.length < totalCount;
+  const [hasMore, setHasMore] = useState(initialEpisodes.length < totalCount);
 
   const loadMore = useCallback(async () => {
     if (isLoading || !hasMore) return;
     setIsLoading(true);
     setError(false);
     try {
-      const res = await fetch(
-        `/api/proxy/api/v1/topics/${topicSlug}/episodes/?limit=${LOAD_MORE_LIMIT}&offset=${offset}`
-      );
-      if (!res.ok) throw new Error('Failed to fetch');
-      const data: PaginatedResponse<Episode> = await res.json();
-      setEpisodes((prev) => [...prev, ...data.results]);
+      const data = await fetchTopicPage<Episode>(topicSlug, 'episodes', LOAD_MORE_LIMIT, offset);
+      setEpisodes((prev) => appendNew(prev, data.results));
       setOffset((prev) => prev + data.results.length);
+      setHasMore(data.next !== null);
     } catch {
       setError(true);
     } finally {
@@ -52,12 +50,17 @@ export default function TopicEpisodesList({ topicSlug, initialEpisodes, totalCou
       </div>
 
       {error && (
-        <p className="text-center text-red-500 py-4">Failed to load more episodes.</p>
+        <p className="text-center text-red-500 py-4">
+          Failed to load more episodes.{' '}
+          <button type="button" onClick={loadMore} className="underline cursor-pointer">
+            Try again
+          </button>
+        </p>
       )}
 
       {isLoading && <LoadingSpinner />}
 
-      {hasMore && !isLoading && <InfiniteScrollTrigger triggerRef={ref} />}
+      {hasMore && !isLoading && !error && <InfiniteScrollTrigger triggerRef={ref} />}
 
       {!hasMore && episodes.length > 0 && (
         <p className="text-center text-gray-400 text-sm py-8">No more episodes</p>

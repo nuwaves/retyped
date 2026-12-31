@@ -1,6 +1,7 @@
 from unittest.mock import patch
 
 from django.test import TestCase
+from django.utils import timezone
 
 from audio_processing.models import Episode, Podcast, Topic
 
@@ -59,3 +60,29 @@ class SetEpisodeTopicsTest(TestCase):
         with patch.object(Topic, "get_groq_completion") as completion:
             self.assertIsNone(Topic.set_episode_topics(self.episode))
         completion.assert_not_called()
+
+
+class TopicPaginationTest(TestCase):
+    def test_pages_of_tied_episodes_do_not_repeat_or_skip(self):
+        podcast = Podcast.objects.create(name="Podcast", url="https://example.com/rss")
+        topic = Topic.objects.create(topic_id=1, name="Technology", slug="tech")
+        released = timezone.now()
+        ids = []
+        for i in range(12):
+            episode = Episode.objects.create(
+                title=f"Episode {i}",
+                podcast=podcast,
+                raw_audio_url=f"https://example.com/{i}.mp3",
+                release_date=released,
+            )
+            episode.topics.add(topic)
+            ids.append(episode.id)
+
+        seen = []
+        for offset in range(0, 12, 3):
+            response = self.client.get(
+                f"/api/v1/topics/tech/episodes/?limit=3&offset={offset}"
+            )
+            seen += [row["id"] for row in response.json()["results"]]
+
+        self.assertEqual(seen, sorted(ids, reverse=True))

@@ -26,7 +26,10 @@ class TopicViewSet(
     @action(detail=True, methods=["get"], url_path="episodes")
     def episodes(self, request, slug=None):
         topic = self.get_object()
-        episodes = topic.episodes.select_related("podcast").order_by("-release_date")
+        # Offset paging needs a total order: many episodes share a release date.
+        episodes = topic.episodes.select_related("podcast").order_by(
+            "-release_date", "-id"
+        )
         page = self.paginate_queryset(episodes)
         if page is not None:
             serializer = EpisodeListSerializer(page, many=True)
@@ -40,7 +43,7 @@ class TopicViewSet(
         quotes = (
             Quote.objects.filter(episode__topics=topic)
             .select_related("episode", "episode__podcast")
-            .order_by("-created_at")
+            .order_by("-created_at", "-id")
         )
         page = self.paginate_queryset(quotes)
         if page is not None:
