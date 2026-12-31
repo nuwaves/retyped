@@ -20,6 +20,7 @@ import array
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -154,6 +155,7 @@ else:
 OUTPUT = json.dumps({"segments": [seg(0, 3, 1), seg(3, 6, 2)]})
 
 
+@unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
 class DiarizerCase(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
