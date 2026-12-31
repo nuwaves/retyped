@@ -167,6 +167,41 @@ class SnapTest(unittest.TestCase):
     def test_nothing_quieter_leaves_the_turn(self):
         self.assertEqual(self.cut(None), 10.0)
 
+    def lengths(self, turns, pauses, seconds):
+        samples = array.array("f", [0.5]) * int(seconds * w.RATE)
+        for pause in pauses:
+            a, b = int(pause * w.RATE), int((pause + 0.2) * w.RATE)
+            samples[a:b] = array.array("f", bytes((b - a) * 4))
+        turns = [(start, number % 2 + 1) for number, start in enumerate(turns)]
+        pieces = list(w.chunks(io.BytesIO(samples.tobytes()), turns=turns))
+        joined = array.array("f")
+        for _, _, piece, _ in pieces:
+            joined.extend(piece)
+        self.assertEqual(joined.tobytes(), samples.tobytes())
+        self.assertEqual([p[3] for p in pieces], [who for _, who in turns])
+        return [end - start for start, end, _, _ in pieces]
+
+    def test_a_move_never_shrinks_a_short_turn(self):
+        for turns, pause, seconds in (
+            ((0, 10, 11.5), 10.9, 18),  # pause near both ends of a short turn
+            ((0, 10, 11.5), 9.9, 18),
+            ((0, 1.5, 9), 0.6, 18),  # the first turn
+            ((0, 10), 9.2, 11.5),  # the last turn
+            ((0, 10), 10.6, 11.5),
+        ):
+            for length in self.lengths(turns, [pause], seconds):
+                self.assertGreaterEqual(length, w.MIN_TURN_SECONDS, (turns, pause))
+
+    def test_a_turn_keeps_its_minimum_but_can_still_move(self):
+        first, middle, _ = self.lengths((0, 10, 12.5), [10.6], 18)
+        self.assertAlmostEqual(first, 10.7, delta=0.11)
+        self.assertGreaterEqual(middle, w.MIN_TURN_SECONDS)
+
+    def test_an_already_short_turn_is_not_shortened(self):
+        for pause in (9.3, 10.5):
+            lengths = self.lengths((0, 10, 10.5), [pause], 18)
+            self.assertGreaterEqual(lengths[1], 0.5)
+
     def test_any_turns_keep_every_sample_once(self):
         rng = random.Random(7)
         for _ in range(20):

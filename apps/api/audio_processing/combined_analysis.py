@@ -56,6 +56,24 @@ NOT_WORD = re.compile(r"[\W_]+")
 # Postgres refuses NUL and lone surrogates, which JSON escapes can carry.
 UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
 
+# Summary markdown, in any language: "## Heading" or a line that is all bold, a
+# bulleted or numbered item, and what an opening paragraph must not start with.
+HEADING = re.compile(
+    r"^[ \t]{0,3}(?:#{1,6}[ \t]+\S.*"
+    r"|(\*\*|__)(?!\s)(?:(?!\1).){1,80}\1[ \t]*[:\uff1a]?[ \t]*)$",
+    re.M,
+)
+LIST_ITEM = re.compile(
+    r"^[ \t]*(?:(?:[-*+\u2022]|\d{1,3}[.)])[ \t]+|\u30fb[ \t]*)\S", re.M
+)
+NOT_PROSE = re.compile(r">|([-*_])\1{2,}[ \t]*$", re.M)
+# Thai, Lao, Myanmar, Khmer, kana and Chinese characters: written without spaces.
+UNSPACED = re.compile(
+    "[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff"
+    "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]"
+)
+FENCED = re.compile(r"```(?:markdown|md)?[ \t]*\n(.*?)\n[ \t]*```", re.S | re.I)
+
 # The example values in the second prompt, which a model may send back as its
 # answer.
 EXAMPLE_NAME = "John Doe"
@@ -247,23 +265,33 @@ def _list(value):
     return value
 
 
+def _word_count(text):
+    """Words; where there are no spaces, two characters count as one."""
+    text, unspaced = UNSPACED.subn(" ", text)
+    tokens = text.split()
+    if unspaced:
+        # Don't count the punctuation left between the removed characters.
+        tokens = [t for t in tokens if any(c.isalnum() for c in t)]
+    return len(tokens) + unspaced // 2
+
+
 def summary_problem(markdown, transcript):
     """Why a summary is too thin to publish, or None."""
-    size = len(transcript.split())
-    words = len(markdown.split())
+    size = _word_count(transcript)
+    words = _word_count(markdown)
     floor = min(MIN_SUMMARY_WORDS, max(20, size // 10))
     if words < floor:
         return f"summary too short: {words} words, expected at least {floor}"
-    if markdown.lstrip().startswith(("#", "-", "*", ">")):
+    start = markdown.lstrip()
+    if any(p.match(start) for p in (HEADING, LIST_ITEM, NOT_PROSE)):
         return "summary has no opening paragraph"
     if size < TAKEAWAY_MIN_TRANSCRIPT_WORDS:
         return None
-    section = re.search(
-        r"^## Key takeaways[ \t]*$(.*?)(?=^## |\Z)", markdown, re.M | re.S
-    )
-    if not section:
+    # Any heading will do: its wording changes with the language and the model.
+    heading = HEADING.search(markdown)
+    if not heading:
         return "summary has no Key takeaways section"
-    bullets = len(re.findall(r"^[ \t]*[-*\u2022] +\S", section.group(1), re.M))
+    bullets = len(LIST_ITEM.findall(markdown, heading.end()))
     need = min(MIN_TAKEAWAYS, max(2, size // 500))
     if bullets < need:
         return f"summary has {bullets} takeaways, expected at least {need}"
@@ -273,9 +301,17 @@ def summary_problem(markdown, transcript):
 def _summary(value, transcript):
     if not isinstance(value, str) or not value.strip():
         raise Invalid("empty summary")
-    value = re.sub(r"<think>.*?</think>", "", value, flags=re.DOTALL).strip()
+    value = value.replace("\r\n", "\n")
+    value, thoughts = re.subn(r"<think>.*?</think>", "", value, flags=re.DOTALL)
+    value = value.strip()
+    fenced = FENCED.fullmatch(value)
+    if fenced:
+        value = fenced.group(1).strip()
     if not value or value.startswith("<think>"):
         raise Invalid("empty summary")
+    # A summary may mention <think>, but not beside reasoning we just removed.
+    if "</think>" in value or (thoughts and "<think>" in value):
+        raise Invalid("unfinished reasoning")
     if UNSTORABLE.search(value):
         raise Invalid("unstorable characters")
     problem = summary_problem(value, transcript)

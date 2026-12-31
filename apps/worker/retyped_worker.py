@@ -87,8 +87,9 @@ MAX_DIARIZER_OUTPUT = 5_000_000
 MAX_SPEAKERS = 20
 # Shorter turns are interjections; they stay with the speaker around them.
 MIN_TURN_SECONDS = 1.5
-# How far a turn may move to be cut in a pause. Under MIN_TURN_SECONDS, so
-# it never reaches the next turn.
+# How far a turn boundary may move to be cut in a pause. A move never leaves the
+# turn on either side shorter than MIN_TURN_SECONDS, and never shortens one that
+# is already shorter.
 TURN_SNAP_SECONDS = 1.0
 
 
@@ -421,10 +422,10 @@ def _quietest(samples, low, high):
     return cut
 
 
-def _nearby_pause(samples, cut, high):
+def _nearby_pause(samples, cut, low, high):
     """
     cut, moved to the middle of a quieter tenth of a second within
-    TURN_SNAP_SECONDS of it, and no further than high. Ties go to the closest.
+    TURN_SNAP_SECONDS of it, from low to high. Ties go to the closest.
     """
     frame = RATE // 10
     half = frame // 2
@@ -434,7 +435,7 @@ def _nearby_pause(samples, cut, high):
     best = None
     for step in range(-reach, reach + 1):
         middle = cut + step * frame
-        if middle < half or middle > high or middle + half > len(samples):
+        if middle < max(low, half) or middle > high or middle + half > len(samples):
             continue
         energy = sum(x * x for x in samples[middle - half : middle + half])
         key = (energy, abs(step))
@@ -455,6 +456,7 @@ def chunks(
     turn boundaries are moved into a nearby pause where there is one.
     """
     low, high = int(min_seconds * RATE), int(max_seconds * RATE)
+    shortest = int(MIN_TURN_SECONDS * RATE)
     held = array.array("f")
     offset = 0
     finished = False
@@ -473,10 +475,12 @@ def chunks(
         left = ahead[0][0] - offset if ahead else None
         turned = left is not None and left <= min(len(held), high)
         if turned:
-            end = min(len(held), high)
+            # Where the turn after this boundary stops, as far as is known.
+            after = len(held)
             if len(ahead) > 1:
-                end = min(end, ahead[1][0] - offset - 1)
-            cut = _nearby_pause(held, left, end)
+                after = min(after, ahead[1][0] - offset)
+            end = min(high, after - min(shortest, after - left))
+            cut = _nearby_pause(held, left, min(shortest, left), end)
         elif len(held) <= high:
             cut = len(held)
         else:

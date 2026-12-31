@@ -120,8 +120,54 @@ class SummaryTest(SimpleTestCase):
             "A single opening paragraph. " * 30,
             markdown(words=100),
             markdown(bullets=3),
-            markdown(heading="## Highlights"),
             markdown().split("\n\n", 1)[1],
+        ):
+            self.assert_thin(text)
+
+    def test_formatting_does_not_matter(self):
+        for heading in (
+            "## KEY TAKEAWAYS",
+            "## Key Takeaways:",
+            "### Key takeaways",
+            "**Key takeaways**",
+            "**Key takeaways:**",
+            "**Key takeaways**:",
+            "## Points clés",
+            "## Highlights",
+        ):
+            self.assert_ok(markdown(heading=heading))
+        numbered = markdown().replace("\n- ", "\n1. ")
+        self.assert_ok(numbered)
+        self.assert_ok(numbered.replace("1. ", "1) "))
+        self.assert_ok(markdown().replace("\n", "\r\n"))
+        self.assert_ok(markdown().replace("\n- ", "\n### Theme\n- "))
+        for opening in ("**Two people** talk.", "*Two people* talk.", "_Two_ talk."):
+            self.assert_ok(f"{opening}\n\n{markdown()}")
+
+    def test_languages_without_spaces(self):
+        point = "- " + "倉庫はデータレイクを吸収すると述べた。" * 4
+        text = "二人が倉庫について話す。\n\n## 重要なポイント\n\n" + "\n".join(
+            [point] * 6
+        )
+        self.assert_ok(text, "倉庫の話をします。" * 1000)
+        self.assert_thin("二人が倉庫について話す。" * 3, "倉庫の話をします。" * 1000)
+
+    def test_a_list_or_heading_is_not_an_opening_paragraph(self):
+        body = markdown()
+        for start in ("**Overview**", "# Title", "1. First", "- First", "> Quote"):
+            self.assert_thin(f"{start}\n\n{body}")
+
+    def test_markdown_fence_is_removed(self):
+        for fence in ("```markdown", "```md", "```"):
+            text = f"{fence}\n{markdown()}\n```"
+            result = ca.parse_summary(text, LONG)
+            self.assertEqual(result.values, {"summary": markdown().strip()})
+
+    def test_leftover_reasoning_is_rejected(self):
+        for text in (
+            f"Let me draft this.\n</think>\n\n{markdown()}",
+            f"<think>a</think>\n\n{markdown()}\n<think>Now check",
+            f"<think>a</think>Draft: <think>b\n\n{markdown()}",
         ):
             self.assert_thin(text)
 
