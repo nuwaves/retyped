@@ -3,7 +3,6 @@ import logging
 import os
 import re
 import tempfile
-import time
 from pathlib import Path
 
 import requests
@@ -178,19 +177,15 @@ class GroqMixin:
         try:
             with fetch(clean_url, stream=True, timeout=300) as r:
                 r.raise_for_status()
-                until = time.monotonic() + safe_fetch.AUDIO_DEADLINE
-                size = 0
+                body = safe_fetch.LimitedReader(
+                    r.raw,
+                    safe_fetch.MAX_AUDIO_BYTES,
+                    safe_fetch.AUDIO_DEADLINE,
+                    decode_content=True,
+                )
                 with tempfile.NamedTemporaryFile(delete=False) as tmp:
                     tmp_path = tmp.name
-                    for chunk in r.iter_content(chunk_size=65536):
-                        size += len(chunk)
-                        if (
-                            size > safe_fetch.MAX_AUDIO_BYTES
-                            or time.monotonic() > until
-                        ):
-                            raise safe_fetch.DownloadLimitExceeded(
-                                "Audio download is over its size or time limit"
-                            )
+                    for chunk in iter(lambda: body.read(65536), b""):
                         tmp.write(chunk)
             file_size = os.path.getsize(tmp_path)
             max_chunk_size = 100 * 1024 * 1024  # 100MB

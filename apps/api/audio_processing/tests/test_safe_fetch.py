@@ -1,7 +1,11 @@
+import contextlib
+import gzip
 import shutil
+import socketserver
 import subprocess
 import tempfile
 import threading
+import time
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -56,6 +60,54 @@ class _Server:
     def __exit__(self, *exc):
         self.httpd.shutdown()
         self.httpd.server_close()
+
+
+class _RawServer:
+    """A loopback server that answers with whatever `respond` writes."""
+
+    def __init__(self, respond):
+        self.stop = threading.Event()
+        server = self
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                with contextlib.suppress(OSError):
+                    path = self.request.recv(65536).split()[1].decode()
+                    respond(server, self.request, path)
+
+        self.tcp = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.tcp.server_address[1]}/0"
+
+    def drip(self, sock, data=b"a", every=0.1):
+        """Keep sending, often enough that no socket timeout trips."""
+        until = time.monotonic() + 8
+        while time.monotonic() < until and not self.stop.wait(every):
+            sock.sendall(data)
+
+    def __enter__(self):
+        threading.Thread(target=self.tcp.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        self.tcp.shutdown()
+        self.tcp.server_close()
+
+
+OK = b"HTTP/1.1 200 OK\r\n"
+
+
+def _sends(*parts, then=None):
+    """Send these bytes, then drip, stall or (by default) close."""
+
+    def respond(server, sock, path):
+        sock.sendall(b"".join(parts))
+        if then == "drip":
+            server.drip(sock)
+        elif then == "stall":
+            server.stop.wait(8)
+
+    return respond
 
 
 def _only(*allowed):
@@ -214,3 +266,134 @@ class AudioConversionTest(SimpleTestCase):
             playlist.write_text("ffconcat version 1.0\nfile tone.wav\n")
             with self.assertRaises(RuntimeError):
                 audio_chunking.preprocess_audio(playlist)
+
+
+@_only("127.0.0.1")
+class DeadlineTest(SimpleTestCase):
+    def assert_cut_off(self, respond):
+        with _RawServer(respond) as server:
+            started = time.monotonic()
+            with self.assertRaises(safe_fetch.DownloadLimitExceeded):
+                safe_fetch.fetch_bytes(server.url, deadline=1, timeout=5)
+            self.assertLess(time.monotonic() - started, 4)
+
+    def test_dripped_status_line(self):
+        self.assert_cut_off(_sends(b"HTTP/1.1 ", then="drip"))
+
+    def test_dripped_header(self):
+        self.assert_cut_off(_sends(OK, b"X-Slow: ", then="drip"))
+
+    def test_dripped_body_of_stated_length(self):
+        self.assert_cut_off(_sends(OK, b"Content-Length: 1000\r\n\r\n", then="drip"))
+
+    def test_dripped_body_of_unstated_length(self):
+        self.assert_cut_off(_sends(OK, b"Connection: close\r\n\r\n", then="drip"))
+
+    def test_dripped_chunk_size(self):
+        head = b"Transfer-Encoding: chunked\r\n\r\n"
+        self.assert_cut_off(_sends(OK, head, then="drip"))
+
+    def test_slow_redirects_add_up(self):
+        def respond(server, sock, path):
+            server.stop.wait(0.4)
+            sock.sendall(
+                b"HTTP/1.1 302 Found\r\nLocation: /%d\r\n"
+                b"Content-Length: 0\r\n\r\n" % (int(path[1:]) + 1)
+            )
+
+        self.assert_cut_off(respond)
+
+    def test_streamed_body_read_outside_the_main_thread(self):
+        errors = []
+
+        def read(url):
+            try:
+                with safe_fetch.get(url, deadline=1, stream=True, timeout=5) as resp:
+                    safe_fetch.LimitedReader(resp.raw, 1000, 1).read()
+            except requests.RequestException as e:
+                errors.append(type(e))
+
+        head = b"Content-Length: 1000\r\n\r\n"
+        with _RawServer(_sends(OK, head, then="drip")) as server:
+            thread = threading.Thread(target=read, args=(server.url,))
+            thread.start()
+            thread.join(4)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [safe_fetch.DownloadLimitExceeded])
+
+
+@_only("127.0.0.1")
+class RedirectTest(SimpleTestCase):
+    def test_redirect_body_is_not_read_and_the_connection_is_closed(self):
+        closed = threading.Event()
+
+        def respond(server, sock, path):
+            if path == "/0":
+                # Promises a body and never sends it.
+                sock.sendall(
+                    b"HTTP/1.1 302 Found\r\nLocation: /1\r\n"
+                    b"Content-Length: 300000000\r\n\r\n"
+                )
+                sock.settimeout(3)
+                if sock.recv(1) == b"":
+                    closed.set()
+            else:
+                sock.sendall(OK + b"Content-Length: 2\r\n\r\nok")
+
+        with _RawServer(respond) as server:
+            self.assertEqual(safe_fetch.fetch_bytes(server.url, timeout=2), b"ok")
+            self.assertTrue(closed.wait(3))
+
+    def test_long_chain_to_a_chunked_gzip_feed(self):
+        packed = gzip.compress(RSS)
+
+        def respond(server, sock, path):
+            hop = int(path[1:])
+            if hop < 25:
+                sock.sendall(
+                    b"HTTP/1.1 301 Moved\r\nLocation: /%d\r\n"
+                    b"Content-Length: 5\r\n\r\nmoved" % (hop + 1)
+                )
+                return
+            sock.sendall(
+                OK + b"Content-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"
+                b"%x\r\n%s\r\n0\r\n\r\n" % (len(packed), packed)
+            )
+
+        with _RawServer(respond) as server:
+            self.assertEqual(safe_fetch.fetch_bytes(server.url, timeout=5), RSS)
+
+
+BROKEN_BODIES = {
+    "short": _sends(OK, b"Content-Length: 100\r\n\r\nabc"),
+    "short chunk": _sends(OK, b"Transfer-Encoding: chunked\r\n\r\n64\r\nabc"),
+    "stalled": _sends(OK, b"Content-Length: 100\r\n\r\nabc", then="stall"),
+    "bad gzip": _sends(OK, b"Content-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc"),
+}
+
+
+@_only("127.0.0.1")
+class BrokenBodyTest(SimpleTestCase):
+    def test_callers_get_the_errors_they_handle(self):
+        for name, respond in BROKEN_BODIES.items():
+            with self.subTest(name), _RawServer(respond) as server:
+                with self.assertRaises(requests.RequestException):
+                    safe_fetch.fetch_bytes(server.url, timeout=0.5)
+                with patch.object(dashboard_views, "FEED_PREVIEW_TIMEOUT", 0.5):
+                    feed, error = dashboard_views._fetch_feed_preview(server.url)
+                self.assertIsNone(feed)
+                self.assertIn("Couldn't download", error)
+                with override_settings(HTTP_TIMEOUT=0.5):
+                    self.assertIsNone(fetch_transcript(server.url, "srt"))
+                if name == "bad gzip":
+                    continue  # the upload stores the bytes undecoded
+                with (
+                    override_settings(AWS_S3_BUCKET="b"),
+                    patch("audio_processing.models.episode.get_s3_client") as s3,
+                    self.assertLogs("audio_processing.models.episode") as logs,
+                ):
+                    s3.return_value.upload_fileobj.side_effect = (
+                        lambda body, *args, **kwargs: body.read()
+                    )
+                    self.assertIsNone(Episode().upload_audio_to_s3(server.url))
+                self.assertIn("Failed to download audio file", logs.output[-1])

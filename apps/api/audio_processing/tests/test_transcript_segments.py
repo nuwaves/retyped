@@ -105,7 +105,7 @@ class StoreSegmentsTest(TestCase):
 
     def _download(self, mock_get):
         download = MagicMock()
-        download.iter_content.return_value = [b"audio"]
+        download.raw.read.side_effect = [b"audio", b""]
         mock_get.return_value.__enter__.return_value = download
 
     @patch(POST)
