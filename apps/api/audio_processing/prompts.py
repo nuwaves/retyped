@@ -224,12 +224,13 @@ Transcript:
 """
 
 
-def get_quote_extraction_prompt(transcript):
+def get_quote_extraction_prompt(transcript, podcast=None):
     """
     Generate a prompt for extracting key quotes from a podcast episode transcript.
 
     Args:
         transcript: The podcast transcript to analyze for quotes
+        podcast: The show, so a quote names its host instead of "Host"
 
     Returns:
         str: Formatted prompt for quote extraction
@@ -257,7 +258,7 @@ Format your response as JSON with this structure:
     ]
 }}
 
-Transcript:
+{usual_hosts_note(podcast)}Transcript:
 {transcript}"""
 
 

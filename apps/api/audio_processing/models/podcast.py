@@ -24,6 +24,10 @@ from audio_processing.transcript_manager import (
 logger = logging.getLogger(__name__)
 
 
+# One entry that reads like several people.
+SEVERAL_PEOPLE = r"[;&]|\s[Aa][Nn][Dd]\s"
+
+
 def split_names(value):
     """Names from a comma or newline separated string, tidied and deduplicated."""
     names = {}
@@ -103,8 +107,14 @@ class Podcast(models.Model, SearchableMixin):
         max_length=500,
         blank=True,
         default="",
+        db_default="",
         validators=[
-            RegexValidator(":", "Names can't contain a colon.", inverse_match=True)
+            RegexValidator(":", "Names can't contain a colon.", inverse_match=True),
+            RegexValidator(
+                SEVERAL_PEOPLE,
+                "Separate hosts with commas, one person each (no ';', '&' or 'and').",
+                inverse_match=True,
+            ),
         ],
         help_text="The show's usual hosts, separated by commas. Used to name the host in transcripts.",
     )
@@ -162,6 +172,12 @@ class Podcast(models.Model, SearchableMixin):
 
     def get_absolute_url(self):
         return "/shows/" + self.slug
+
+    def clean_fields(self, exclude=None):
+        # Validate hosts as save() stores it: ", " can make it longer.
+        if not exclude or "hosts" not in exclude:
+            self.hosts = ", ".join(split_names(self.hosts))
+        super().clean_fields(exclude=exclude)
 
     @property
     def host_names(self):

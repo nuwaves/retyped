@@ -15,13 +15,19 @@ class Migration(migrations.Migration):
             name="hosts",
             field=models.CharField(
                 blank=True,
+                db_default="",
                 default="",
                 help_text="The show's usual hosts, separated by commas. Used to name the host in transcripts.",
                 max_length=500,
                 validators=[
                     django.core.validators.RegexValidator(
                         ":", "Names can't contain a colon.", inverse_match=True
-                    )
+                    ),
+                    django.core.validators.RegexValidator(
+                        "[;&]|\\s[Aa][Nn][Dd]\\s",
+                        "Separate hosts with commas, one person each (no ';', '&' or 'and').",
+                        inverse_match=True,
+                    ),
                 ],
             ),
         ),

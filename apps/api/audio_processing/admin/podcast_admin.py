@@ -1,7 +1,9 @@
 from django.contrib import admin
+from django.core.exceptions import ValidationError
 from django.db.models import Count
 from django.urls import reverse
 from django.utils.html import format_html
+from import_export import resources
 from import_export.admin import ImportExportModelAdmin
 
 from audio_processing.models import Podcast
@@ -12,8 +14,27 @@ from audio_processing.tasks.podcast_tasks import (
 )
 
 
+class PodcastResource(resources.ModelResource):
+    """Import skips model validation; run it for hosts, which scripts rely on."""
+
+    class Meta:
+        model = Podcast
+
+    def validate_instance(
+        self, instance, import_validation_errors=None, validate_unique=True
+    ):
+        errors = dict(import_validation_errors or {})
+        others = [f.name for f in Podcast._meta.fields if f.name != "hosts"]
+        try:
+            instance.clean_fields(exclude=others)
+        except ValidationError as error:
+            errors = error.update_error_dict(errors)
+        super().validate_instance(instance, errors, validate_unique)
+
+
 @admin.register(Podcast)
 class PodcastAdmin(ImportExportModelAdmin):
+    resource_classes = [PodcastResource]
     list_display = (
         "name",
         "slug",

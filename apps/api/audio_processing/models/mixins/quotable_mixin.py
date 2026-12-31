@@ -38,7 +38,9 @@ class QuotableMixin:
             # Prepare the prompt for quote extraction
             # Limit transcript length to avoid token limits
             transcript_excerpt = self.transcript[:8000]
-            prompt = get_quote_extraction_prompt(transcript_excerpt)
+            prompt = get_quote_extraction_prompt(
+                transcript_excerpt, getattr(self, "podcast", None)
+            )
 
             response = self.get_groq_completion(prompt, max_tokens=2000)
             if not response:
