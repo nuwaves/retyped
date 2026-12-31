@@ -1,10 +1,15 @@
 """
-Summary, tags, entities, quotes and topic from ONE chat completion, so the
-transcript is paid for once.
+Summary, tags, entities, quotes and topic from TWO chat completions:
+
+1. the summary, with today's summary prompt, as markdown;
+2. tags, entities, quotes and topic as one JSON object.
+
+(Asked for all five in one JSON object, the model often stopped the summary after
+its opening paragraph.) Both prompts start with the transcript.
 
 Pure: no Django settings or database access. The caller passes the transcript,
-the allowed tags and topics and a function that sends the request. Every field
-of the answer is checked on its own; a field that fails is reported in
+the allowed tags and topics and a function that sends one request. Every field
+of the answers is checked on its own; a field that fails is reported in
 Result.errors so the caller can make today's single call for just that field.
 
     result = analyze(transcript, complete=send, model="...", tags=[...], topics=[...])
@@ -13,6 +18,7 @@ Result.errors so the caller can make today's single call for just that field.
     result.errors   # {field: reason} for requested fields that failed
 """
 
+import hashlib
 import json
 import re
 import unicodedata
@@ -28,14 +34,20 @@ from audio_processing.prompts import (
 FIELDS = ("summary", "tags", "entities", "quotes", "topic")
 ENTITY_TYPES = ("PERSON", "ORGANIZATION", "PRODUCT")
 
-# Same cap as the summary call. Longer transcripts are not combined, because
-# cutting them would lose entities and tags from the end.
+# Same cap as the single summary call. Longer transcripts are not sent here,
+# because cutting them would lose entities and tags from the end.
 MAX_TRANSCRIPT_CHARS = 156000
-# Room for all five answers, plus reasoning tokens where the model spends them.
+# Room for the answers, plus reasoning tokens where the model spends them.
 MAX_TOKENS = 16384
+SUMMARY_MAX_TOKENS = 8192
 MAX_TAGS = 10
 MAX_QUOTES = 12
 MIN_QUOTE_CHARS = 10
+# A summary is thin below these. The prompt asks for 250 to 450 words and 5 to 8
+# takeaways; the floors are lower for transcripts too short to support that.
+MIN_SUMMARY_WORDS = 180
+MIN_TAKEAWAYS = 4
+TAKEAWAY_MIN_TRANSCRIPT_WORDS = 600
 MAX_NAME_CHARS = 255
 MAX_SPEAKER_CHARS = 2000
 
@@ -44,8 +56,8 @@ NOT_WORD = re.compile(r"[\W_]+")
 # Postgres refuses NUL and lone surrogates, which JSON escapes can carry.
 UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
 
-# The example values in the prompt, which a model may send back as its answer.
-EXAMPLE_SUMMARY = "the summary, as markdown"
+# The example values in the second prompt, which a model may send back as its
+# answer.
 EXAMPLE_NAME = "John Doe"
 EXAMPLE_SPEAKER = "Name or Unknown"
 
@@ -70,40 +82,27 @@ def requested_fields(tags, topics, topic_text=None):
     return tuple(name for name in FIELDS if name not in skip)
 
 
-def build_prompt(
-    transcript,
-    *,
-    tags=(),
-    topics=(),
-    topic_text=None,
-    podcast_name="",
-    episode_title="",
-    podcast_description="",
-    episode_description="",
-):
-    wanted = requested_fields(tags, topics, topic_text)
-    keys = {
-        "summary": f'"summary": "{EXAMPLE_SUMMARY}"',
-        "tags": '"tags": [tag ids]',
-        "entities": f'"entities": [{{"name": "{EXAMPLE_NAME}", "type": "PERSON"}}]',
-        "quotes": f'"quotes": [{{"text": "exact quote", "speaker": "{EXAMPLE_SPEAKER}"}}]',
-        "topic": '"topic_id": topic id or null',
-    }
-    sections = [
-        "You analyze one podcast episode. The transcript is at the end. Do every "
-        "task below and answer with ONE JSON object and nothing else, shaped "
-        "like this:\n{" + ", ".join(keys[name] for name in wanted) + "}",
-        f"""Show: {podcast_name}
+def _context(podcast_name, episode_title, podcast_description, episode_description):
+    return f"""Show: {podcast_name}
 Episode title: {episode_title}
 Show description: {podcast_description}
-Episode description: {episode_description}""",
-        f"""## Task "summary"
+Episode description: {episode_description}"""
 
-{SUMMARY_PURPOSE}
 
-The structure and rules below apply to the text of the "summary" string only.
+def _field_tasks(wanted, tags, topics, topic_text):
+    """Instructions for quotes, entities, tags and topic, in answer order."""
+    sections = [
+        f"""## Task "quotes"
 
-{SUMMARY_RULES}""",
+Extract {MAX_QUOTES} of the most interesting quotes, taken from the whole episode, beginning to end. Give fewer than {MAX_QUOTES} only if the transcript does not hold that many worth keeping.
+{QUOTE_CRITERIA}
+
+Copy each quote word for word from the transcript (keep it concise, ideally 1-3 sentences from one speaker). Never tidy, shorten or join what was said. Every quote is a different passage: never repeat one. The speaker is the person's name if identifiable from context, otherwise "Unknown".""",
+        f"""## Task "entities"
+
+{ENTITY_RULES}. Each "type" is one of PERSON, ORGANIZATION, PRODUCT.
+
+This list is an index of the episode, not a highlight list: go through the transcript from start to finish and include EVERY person, organization and product that is named, including ones mentioned only once or in passing. An hour of conversation usually names 20 to 60. List each one once.""",
     ]
     if "tags" in wanted:
         sections.append(f"""## Task "tags"
@@ -112,15 +111,6 @@ Suggest which of these tags are most relevant, considering the topic, genre, sub
 
 Available tags:
 {json.dumps(list(tags), indent=2)}""")
-    sections.append(f"""## Task "entities"
-
-{ENTITY_RULES}. Each "type" is one of PERSON, ORGANIZATION, PRODUCT.""")
-    sections.append(f"""## Task "quotes"
-
-Extract up to {MAX_QUOTES} of the most interesting quotes.
-{QUOTE_CRITERIA}
-
-Copy each quote word for word from the transcript (keep it concise, ideally 1-3 sentences from one speaker). The speaker is the person's name if identifiable from context, otherwise "Unknown".""")
     if "topic" in wanted:
         notes = f"\n\nEpisode title and show notes:\n{topic_text}" if topic_text else ""
         sections.append(f"""## Task "topic_id"
@@ -129,8 +119,93 @@ Pick the ONE topic from the list that best fits this episode, going by its title
 
 Available topics:
 {json.dumps(list(topics), indent=2)}{notes}""")
-    sections.append(f"## Transcript\n\n{transcript}")
-    return "\n\n".join(sections)
+    return sections
+
+
+FIELD_KEYS = {
+    "quotes": '"quotes": [{"text": "exact quote", "speaker": "Name or Unknown"}]',
+    "entities": '"entities": [{"name": "John Doe", "type": "PERSON"}]',
+    "tags": '"tags": [tag ids]',
+    "topic": '"topic_id": topic id or null',
+}
+
+
+def build_summary_prompt(
+    transcript,
+    *,
+    podcast_name="",
+    episode_title="",
+    podcast_description="",
+    episode_description="",
+    **_,
+):
+    """The first call's prompt: today's summary prompt, transcript moved to the front."""
+    return "\n\n".join(
+        [
+            f"## Transcript\n\n{transcript}",
+            "The transcript of the episode is above.",
+            SUMMARY_PURPOSE,
+            _context(
+                podcast_name, episode_title, podcast_description, episode_description
+            ),
+            SUMMARY_RULES,
+        ]
+    )
+
+
+def build_prompt(transcript, *, tags=(), topics=(), topic_text=None, **_):
+    """The second call's prompt: quotes, entities, tags and topic."""
+    wanted = requested_fields(tags, topics, topic_text)
+    keys = [FIELD_KEYS[n] for n in FIELD_KEYS if n in wanted]
+    return "\n\n".join(
+        [
+            f"## Transcript\n\n{transcript}",
+            "You analyze the podcast episode whose transcript is above. Do every "
+            "task below and answer with ONE JSON object and nothing else, with "
+            "these keys in this order:\n{" + ", ".join(keys) + "}",
+            *_field_tasks(wanted, tags, topics, topic_text),
+        ]
+    )
+
+
+def _body(prompt, model, reasoning_effort, max_tokens, temperature, json_mode):
+    data = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if reasoning_effort:
+        data["reasoning_effort"] = reasoning_effort
+    if json_mode:
+        data["response_format"] = {"type": "json_object"}
+    return data
+
+
+def cache_key(transcript):
+    return hashlib.sha256(transcript.encode()).hexdigest()[:32]
+
+
+def build_summary_request(
+    transcript,
+    *,
+    model,
+    reasoning_effort=None,
+    max_tokens=SUMMARY_MAX_TOKENS,
+    temperature=0.3,
+    **inputs,
+):
+    """The summary call's body: plain markdown, no JSON mode."""
+    data = _body(
+        build_summary_prompt(transcript, **inputs),
+        model,
+        reasoning_effort,
+        max_tokens,
+        temperature,
+        False,
+    )
+    data["prompt_cache_key"] = cache_key(transcript)
+    return data
 
 
 def build_request(
@@ -143,17 +218,16 @@ def build_request(
     json_mode=True,
     **inputs,
 ):
-    """The chat completion body. inputs are build_prompt's keyword arguments."""
-    data = {
-        "model": model,
-        "messages": [{"role": "user", "content": build_prompt(transcript, **inputs)}],
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-    }
-    if reasoning_effort:
-        data["reasoning_effort"] = reasoning_effort
-    if json_mode:
-        data["response_format"] = {"type": "json_object"}
+    """The second call's body. inputs are build_prompt's keyword arguments."""
+    data = _body(
+        build_prompt(transcript, **inputs),
+        model,
+        reasoning_effort,
+        max_tokens,
+        temperature,
+        json_mode,
+    )
+    data["prompt_cache_key"] = cache_key(transcript)
     return data
 
 
@@ -173,7 +247,30 @@ def _list(value):
     return value
 
 
-def _summary(value):
+def summary_problem(markdown, transcript):
+    """Why a summary is too thin to publish, or None."""
+    size = len(transcript.split())
+    words = len(markdown.split())
+    floor = min(MIN_SUMMARY_WORDS, max(20, size // 10))
+    if words < floor:
+        return f"summary too short: {words} words, expected at least {floor}"
+    if markdown.lstrip().startswith(("#", "-", "*", ">")):
+        return "summary has no opening paragraph"
+    if size < TAKEAWAY_MIN_TRANSCRIPT_WORDS:
+        return None
+    section = re.search(
+        r"^## Key takeaways[ \t]*$(.*?)(?=^## |\Z)", markdown, re.M | re.S
+    )
+    if not section:
+        return "summary has no Key takeaways section"
+    bullets = len(re.findall(r"^[ \t]*[-*\u2022] +\S", section.group(1), re.M))
+    need = min(MIN_TAKEAWAYS, max(2, size // 500))
+    if bullets < need:
+        return f"summary has {bullets} takeaways, expected at least {need}"
+    return None
+
+
+def _summary(value, transcript):
     if not isinstance(value, str) or not value.strip():
         raise Invalid("empty summary")
     value = re.sub(r"<think>.*?</think>", "", value, flags=re.DOTALL).strip()
@@ -181,8 +278,9 @@ def _summary(value):
         raise Invalid("empty summary")
     if UNSTORABLE.search(value):
         raise Invalid("unstorable characters")
-    if normalize(value) == normalize(EXAMPLE_SUMMARY):
-        raise Invalid("the prompt's example")
+    problem = summary_problem(value, transcript)
+    if problem:
+        raise Invalid(problem)
     return value
 
 
@@ -266,14 +364,23 @@ def _load(content):
     return data if isinstance(data, dict) else None
 
 
+def parse_summary(content, transcript):
+    """The summary call's reply, plain markdown."""
+    try:
+        return Result(values={"summary": _summary(content or "", transcript)})
+    except Invalid as e:
+        return Result(errors={"summary": str(e)})
+
+
 def parse_response(content, transcript, *, tags=(), topics=(), topic_text=None):
-    """Validate the reply field by field. Never raises on a bad reply."""
-    wanted = requested_fields(tags, topics, topic_text)
+    """Validate the second reply field by field. Never raises on a bad reply."""
+    wanted = tuple(
+        f for f in requested_fields(tags, topics, topic_text) if f != "summary"
+    )
     data = _load(content)
     if data is None:
         return _failed(wanted, "no JSON object in the reply")
     checks = {
-        "summary": _summary,
         "tags": lambda v: _tags(v, {tag["id"] for tag in tags}),
         "entities": lambda v: _entities(v, transcript),
         "quotes": lambda v: _quotes(v, transcript),
@@ -310,9 +417,11 @@ def analyze(
     **inputs,
 ):
     """
-    Make the one call and validate it. complete(request_body) returns the reply
-    text; if it raises, every requested field is reported as failed, except
-    for the exception types in reraise, which are passed on.
+    Make the two calls, summary first, and validate them. complete(request_body)
+    returns the reply text; if it raises, that call's fields are reported as
+    failed and the other call's are kept, except for the exception types in
+    reraise, which are passed on. max_tokens and json_mode apply to the second
+    call.
     """
     lists = {
         "tags": inputs.get("tags", ()),
@@ -323,14 +432,26 @@ def analyze(
     if not (transcript or "").strip():
         return _failed(wanted, "no transcript")
     if max_chars and len(transcript) > max_chars:
-        return _failed(wanted, "transcript too long for one call")
+        return _failed(wanted, "transcript too long")
+    settings = {
+        "model": model,
+        "reasoning_effort": reasoning_effort,
+        "temperature": temperature,
+    }
+    try:
+        content = complete(build_summary_request(transcript, **settings, **inputs))
+    except reraise:
+        raise
+    except Exception as e:  # the caller falls back to the single call
+        result = _failed(("summary",), f"request failed: {e}")
+    else:
+        result = parse_summary(content, transcript)
+
     data = build_request(
         transcript,
-        model=model,
-        reasoning_effort=reasoning_effort,
         max_tokens=max_tokens,
-        temperature=temperature,
         json_mode=json_mode,
+        **settings,
         **inputs,
     )
     try:
@@ -338,5 +459,9 @@ def analyze(
     except reraise:
         raise
     except Exception as e:  # the caller falls back to the single calls
-        return _failed(wanted, f"request failed: {e}")
-    return parse_response(content, transcript, **lists)
+        rest = _failed(wanted[1:], f"request failed: {e}")
+    else:
+        rest = parse_response(content, transcript, **lists)
+    result.values.update(rest.values)
+    result.errors.update(rest.errors)
+    return result

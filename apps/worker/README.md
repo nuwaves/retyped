@@ -78,7 +78,12 @@ the speaker number.
 If the diarizer is missing, fails, runs out of memory or time, the episode is
 transcribed without labels. On a Raspberry Pi 5 a 97-minute episode took 21
 minutes and 1.7 GB; memory grows with length, so episodes over 3 hours are not
-diarized. Backlog episodes and Groq fallbacks are never diarized.
+diarized. Under load it has run at only about twice real time, so the diarizer
+may take three quarters of the audio's length, and at least 20 minutes (135
+minutes for 3 hour audio). The worker keeps renewing its lease meanwhile. It
+stops the diarizer if Retyped takes the lease back, or if no renewal has got
+through for 27 minutes of the 30 minute lease (the episode is then transcribed
+without labels). Backlog episodes and Groq fallbacks are never diarized.
 
 ## Name resolution
 
@@ -125,7 +130,7 @@ URL is on a private network.
 | `RETYPED_WORKER_NAME` | the hostname |
 | `RETYPED_WORKER_DIARIZER` | unset: no speaker labels |
 | `RETYPED_WORKER_DIARIZER_MODEL` | unset: no speaker labels |
-| `RETYPED_WORKER_DIARIZE_TIMEOUT` | `3600` (seconds) |
+| `RETYPED_WORKER_DIARIZE_TIMEOUT` | unset: 0.75 s per second of audio, at least 1200 s. A number is a fixed limit |
 | `RETYPED_WORKER_DIARIZE_MAX_SECONDS` | `10800` (longest audio to diarize) |
 
 ## Server side

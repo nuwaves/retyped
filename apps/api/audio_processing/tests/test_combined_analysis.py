@@ -1,4 +1,4 @@
-"""The one-call analysis: what it asks for and what it accepts back."""
+"""The two-call analysis: what it asks for and what it accepts back."""
 
 import json
 
@@ -6,6 +6,7 @@ from django.test import SimpleTestCase
 
 from audio_processing import combined_analysis as ca
 
+REST = ca.FIELDS[1:]
 TRANSCRIPT = (
     "Welcome to the show. Today we talk about warehouses.\n\n"
     "I think warehouses won't disappear; they’ll absorb data lakes, "
@@ -24,9 +25,21 @@ INPUTS = {
 }
 
 
+SUMMARY = "Two people talk about warehouses. " + "They will absorb data lakes. " * 4
+SUMMARY = SUMMARY.strip()
+# Long enough that a summary needs its takeaways and length.
+LONG = "word " * 3000
+
+
+def markdown(words=250, bullets=6, heading="## Key takeaways"):
+    points = "\n".join(
+        "- " + "point " * (words // max(bullets, 1)) for _ in range(bullets)
+    )
+    return f"Two people talk about warehouses.\n\n{heading}\n\n{points}"
+
+
 def answer(**changes):
     data = {
-        "summary": "Two people talk.\n\n## Key takeaways\n\n- A point",
         "tags": [1, 2],
         "entities": [{"name": "Bill Gates", "type": "PERSON"}],
         "quotes": [{"text": "they'll absorb data lakes", "speaker": "Fraser"}],
@@ -41,36 +54,44 @@ def parse(content, transcript=TRANSCRIPT, tags=TAGS, topics=TOPICS):
 
 
 class BuildRequestTest(SimpleTestCase):
-    def test_transcript_and_lists_are_in_one_message(self):
-        data = ca.build_request(TRANSCRIPT, model="m", **INPUTS)
-        self.assertEqual(data["model"], "m")
-        self.assertEqual(len(data["messages"]), 1)
-        prompt = data["messages"][0]["content"]
-        self.assertEqual(prompt.count(TRANSCRIPT), 1)
-        for text in ('"tag14"', '"Technology"', "Data Show", "With Fraser"):
-            self.assertIn(text, prompt)
-        self.assertNotIn("reasoning_effort", data)
-        self.assertEqual(data["response_format"], {"type": "json_object"})
+    def requests(self, **kwargs):
+        return (
+            ca.build_summary_request(TRANSCRIPT, model="m", **INPUTS, **kwargs),
+            ca.build_request(TRANSCRIPT, model="m", **INPUTS, **kwargs),
+        )
+
+    def test_both_prompts_start_with_the_same_transcript(self):
+        summary, rest = self.requests()
+        for data in (summary, rest):
+            self.assertEqual(data["model"], "m")
+            prompt = data["messages"][0]["content"]
+            self.assertTrue(prompt.startswith(f"## Transcript\n\n{TRANSCRIPT}"))
+            self.assertEqual(prompt.count(TRANSCRIPT), 1)
+        self.assertEqual(summary["prompt_cache_key"], rest["prompt_cache_key"])
+        self.assertNotIn("response_format", summary)
+        self.assertEqual(rest["response_format"], {"type": "json_object"})
 
     def test_keeps_the_rules_of_the_separate_prompts(self):
-        prompt = ca.build_request(TRANSCRIPT, model="m", **INPUTS)["messages"][0][
-            "content"
-        ]
+        summary, rest = (d["messages"][0]["content"] for d in self.requests())
+        for rule in ("250 to 450 words", "Leave out sponsor reads", "With Fraser"):
+            self.assertIn(rule, summary)
         for rule in (
-            "250 to 450 words",
-            "Leave out sponsor reads",
             "'Bill Gates' and not 'William Gates'",
-            "up to 12",
+            "Extract 12 of the most interesting quotes",
+            "include EVERY person",
             "Controversial or thought-provoking",
             "not select more than 10 tags",
+            '"tag14"',
+            '"Technology"',
         ):
-            self.assertIn(rule, prompt)
+            self.assertIn(rule, rest)
 
     def test_reasoning_effort_and_json_mode_are_configurable(self):
-        data = ca.build_request(
-            TRANSCRIPT, model="m", reasoning_effort="low", json_mode=False, **INPUTS
-        )
-        self.assertEqual(data["reasoning_effort"], "low")
+        summary, rest = self.requests(reasoning_effort="none")
+        self.assertEqual(summary["reasoning_effort"], "none")
+        self.assertEqual(rest["reasoning_effort"], "none")
+        data = ca.build_request(TRANSCRIPT, model="m", json_mode=False, **INPUTS)
+        self.assertNotIn("reasoning_effort", data)
         self.assertNotIn("response_format", data)
 
     def test_fields_without_a_list_are_not_asked_for(self):
@@ -80,11 +101,41 @@ class BuildRequestTest(SimpleTestCase):
         self.assertNotIn('"tags"', prompt)
 
 
+class SummaryTest(SimpleTestCase):
+    def assert_thin(self, text, transcript=LONG):
+        result = ca.parse_summary(text, transcript)
+        self.assertEqual(set(result.errors), {"summary"}, str(text)[:80])
+
+    def assert_ok(self, text, transcript=LONG):
+        self.assertEqual(ca.parse_summary(text, transcript).errors, {})
+
+    def test_full_summary_passes(self):
+        self.assert_ok(markdown())
+
+    def test_empty_or_thin_summaries_fail(self):
+        for text in (
+            None,
+            "",
+            "<think>x</think>",
+            "A single opening paragraph. " * 30,
+            markdown(words=100),
+            markdown(bullets=3),
+            markdown(heading="## Highlights"),
+            markdown().split("\n\n", 1)[1],
+        ):
+            self.assert_thin(text)
+
+    def test_short_episodes_need_less(self):
+        self.assert_ok(SUMMARY, TRANSCRIPT)
+        self.assert_ok(markdown(words=90, bullets=2), "word " * 900)
+        self.assert_thin("Too short.", TRANSCRIPT)
+
+
 class ParseResponseTest(SimpleTestCase):
     def test_good_answer(self):
         result = parse(answer())
         self.assertEqual(result.errors, {})
-        self.assertEqual(set(result.values), set(ca.FIELDS))
+        self.assertEqual(set(result.values), set(REST))
         self.assertEqual(result.values["tags"], [1, 2])
         self.assertEqual(result.values["topic"], 3)
 
@@ -98,15 +149,14 @@ class ParseResponseTest(SimpleTestCase):
             with self.subTest(content=content):
                 result = parse(content)
                 self.assertEqual(result.values, {})
-                self.assertEqual(set(result.errors), set(ca.FIELDS))
+                self.assertEqual(set(result.errors), set(REST))
 
     def assert_only_failed(self, result, field):
         self.assertEqual(set(result.errors), {field})
-        self.assertEqual(set(result.values), set(ca.FIELDS) - {field})
+        self.assertEqual(set(result.values), set(REST) - {field})
 
     def test_each_field_fails_alone(self):
         cases = {
-            "summary": ["", "  ", None, 5, "<think>x</think>"],
             "tags": [list(range(1, 12)), [99], [], "1,2", [True], ["1"]],
             "entities": [[], "x", [{"name": "X", "type": "PLACE"}], [{"name": " "}]],
             "quotes": [
@@ -165,6 +215,21 @@ class ParseResponseTest(SimpleTestCase):
         )
         self.assertIsNone(result.values["quotes"][1]["speaker"])
 
+    def test_a_repeated_quote_is_kept_once(self):
+        first = {"text": "they'll absorb data lakes", "speaker": "Fraser"}
+        repeats = [
+            first,
+            dict(first),
+            {"text": "They\u2019ll absorb  data lakes!", "speaker": "Someone else"},
+            {"text": "within five years", "speaker": "Fraser"},
+            dict(first),
+        ]
+        result = parse(answer(quotes=repeats))
+        self.assertEqual(
+            result.values["quotes"],
+            [first, {"text": "within five years", "speaker": "Fraser"}],
+        )
+
     def test_at_most_twelve_quotes(self):
         words = [f"word{i:02d} again" for i in range(20)]
         result = parse(
@@ -174,29 +239,39 @@ class ParseResponseTest(SimpleTestCase):
 
     def test_unrequested_fields_are_ignored(self):
         result = parse(answer(), tags=[], topics=[])
-        self.assertEqual(set(result.values), {"summary", "entities", "quotes"})
+        self.assertEqual(set(result.values), {"entities", "quotes"})
         self.assertEqual(result.errors, {})
 
 
 class AnalyzeTest(SimpleTestCase):
-    def test_calls_once(self):
-        calls = []
+    def run_analyze(self, *replies):
+        calls, queue = [], list(replies)
 
         def complete(data):
             calls.append(data)
-            return answer()
+            reply = queue.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
 
         result = ca.analyze(TRANSCRIPT, complete=complete, model="m", **INPUTS)
-        self.assertEqual(len(calls), 1)
+        return result, calls
+
+    def test_two_calls_summary_first(self):
+        result, calls = self.run_analyze(SUMMARY, answer())
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("response_format", calls[0])
         self.assertEqual(result.errors, {})
+        self.assertEqual(set(result.values), set(ca.FIELDS))
+        self.assertEqual(result.values["summary"], SUMMARY)
 
-    def test_failed_call_fails_every_field(self):
-        def complete(data):
-            raise RuntimeError("boom")
-
-        result = ca.analyze(TRANSCRIPT, complete=complete, model="m", **INPUTS)
-        self.assertEqual(result.values, {})
-        self.assertEqual(set(result.errors), set(ca.FIELDS))
+    def test_one_failed_call_keeps_the_other(self):
+        result, _ = self.run_analyze(RuntimeError("boom"), answer())
+        self.assertEqual(set(result.errors), {"summary"})
+        self.assertEqual(set(result.values), set(REST))
+        result, _ = self.run_analyze(SUMMARY, RuntimeError("boom"))
+        self.assertEqual(set(result.errors), set(REST))
+        self.assertEqual(set(result.values), {"summary"})
 
     def test_too_long_or_empty_transcript_is_not_sent(self):
         def complete(data):
@@ -214,8 +289,10 @@ class UnstorableTextTest(SimpleTestCase):
 
     def test_summary_fails_alone(self):
         for bad in self.BAD:
-            result = parse(answer(summary=f"good{bad}summary"))
-            self.assertEqual(set(result.errors), {"summary"}, repr(bad))
+            result = ca.parse_summary(f"{SUMMARY} good{bad}summary", TRANSCRIPT)
+            self.assertEqual(
+                result.errors, {"summary": "unstorable characters"}, repr(bad)
+            )
 
     def test_entity_is_dropped(self):
         for bad in self.BAD:
@@ -244,29 +321,31 @@ class UnclosedThinkTest(SimpleTestCase):
         ):
             result = parse(content)
             self.assertEqual(result.values, {})
-            self.assertEqual(set(result.errors), set(ca.FIELDS))
+            self.assertEqual(set(result.errors), set(REST))
         result = parse("<think>unfinished " + answer(), tags=[], topics=[])
         self.assertEqual(result.values, {})
 
     def test_summary_that_is_only_unfinished_reasoning(self):
-        result = parse(answer(summary="<think>Let me summarise"))
-        self.assertEqual(set(result.errors), {"summary"})
+        result = ca.parse_summary(f"<think>Let me summarise. {SUMMARY}", TRANSCRIPT)
+        self.assertEqual(result.errors, {"summary": "empty summary"})
 
     def test_a_summary_that_mentions_the_tag_is_kept(self):
-        text = "Models print a <think> tag."
-        self.assertEqual(parse(answer(summary=text)).values["summary"], text)
+        text = f"{SUMMARY} Models print a <think> tag."
+        result = ca.parse_summary(text, TRANSCRIPT)
+        self.assertEqual(result.values["summary"], text)
 
 
 class EchoedTemplateTest(SimpleTestCase):
     def test_the_template_is_not_data(self):
         result = parse(
             answer(
-                summary="the summary, as markdown",
                 entities=[{"name": "John Doe", "type": "PERSON"}],
                 quotes=[{"text": "exact quote", "speaker": "Name or Unknown"}],
             )
         )
-        self.assertEqual(set(result.errors), {"summary", "entities", "quotes"})
+        self.assertEqual(set(result.errors), {"entities", "quotes"})
+        result = ca.parse_summary("the summary, as markdown", TRANSCRIPT)
+        self.assertEqual(set(result.errors), {"summary"})
 
     def test_the_placeholder_speaker_is_no_speaker(self):
         quote = {"text": "they'll absorb data lakes", "speaker": "Name or Unknown"}
@@ -282,14 +361,36 @@ class EchoedTemplateTest(SimpleTestCase):
 
 
 class ReraiseTest(SimpleTestCase):
-    def test_named_errors_are_not_swallowed(self):
-        class Stop(Exception):
-            pass
+    class Stop(Exception):
+        pass
+
+    def run_failing(self, failing, **kwargs):
+        """analyze() with the given call (1 or 2) raising Stop."""
+        sent = []
 
         def complete(data):
-            raise Stop
+            sent.append(data)
+            if len(sent) == failing:
+                raise self.Stop
+            return SUMMARY if len(sent) == 1 else answer()
 
-        with self.assertRaises(Stop):
-            ca.analyze(
-                TRANSCRIPT, complete=complete, model="m", reraise=(Stop,), **INPUTS
+        try:
+            return ca.analyze(
+                TRANSCRIPT, complete=complete, model="m", **INPUTS, **kwargs
             )
+        finally:
+            self.sent = len(sent)
+
+    def test_named_errors_are_not_swallowed_in_either_call(self):
+        for failing in (1, 2):
+            with self.subTest(call=failing), self.assertRaises(self.Stop):
+                self.run_failing(failing, reraise=(self.Stop,))
+            self.assertEqual(self.sent, failing)
+
+    def test_other_errors_fail_only_that_call(self):
+        first = self.run_failing(1)
+        self.assertEqual(set(first.errors), {"summary"})
+        self.assertEqual(set(first.values), set(REST))
+        second = self.run_failing(2)
+        self.assertEqual(set(second.errors), set(REST))
+        self.assertEqual(second.values, {"summary": SUMMARY})

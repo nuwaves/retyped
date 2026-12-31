@@ -3,11 +3,12 @@ Contract for the COMBINED_CALL_ENABLED switch.
 
 Ensures
 - Off (the default): the workflow makes the same calls as before.
-- On: summary, tags, entities, quotes and topic come from one call; a field that
-  fails validation is redone with its single call and the others are kept.
+- On: the summary comes from one call, and tags, entities, quotes and topic from
+  a second; a field that fails validation is redone with its single call and the
+  others are kept.
 Invariants
 - A rerun adds no second copy of a tag, entity or quote.
-- A failed or unsendable combined call leaves the workflow as with the switch off.
+- Failed or unsendable combined calls leave the workflow as with the switch off.
 """
 
 from json import dumps
@@ -15,6 +16,7 @@ from unittest.mock import Mock, patch
 
 import requests
 from billiard.exceptions import SoftTimeLimitExceeded
+from constance import config
 from constance.test import override_config
 from django.test import TestCase, override_settings
 
@@ -25,6 +27,9 @@ from audio_processing.tasks.episode_tasks import process_complete_workflow
 
 TRANSCRIPT = "We talk about warehouses. Warehouses will absorb data lakes soon."
 MARKER = "answer with ONE JSON object"
+SUMMARY_MARKER = "The transcript of the episode is above."
+SUMMARY = "Two people talk about warehouses. " + "They will absorb data lakes. " * 4
+SUMMARY = SUMMARY.strip()
 
 # Phrase in each single-call prompt -> (name, reply)
 SINGLE = {
@@ -66,21 +71,30 @@ class CombinedStepTest(TestCase):
         self.tag = Tag.objects.create(name="Data")
         self.topic = Topic.objects.create(topic_id=1, name="Tech", slug="tech")
         self.calls = []
+        self.summary = SUMMARY
         self.answer = {
-            "summary": "combined summary",
             "tags": [self.tag.id],
             "entities": [{"name": "Acme", "type": "ORGANIZATION"}],
             "quotes": [{"text": "absorb data lakes soon", "speaker": "Unknown"}],
             "topic_id": self.topic.id,
         }
         self.combined_error = None
+        self.summary_error = None
+        self.bodies = []
         post = patch("audio_processing.utils.llm.requests.post", self.fake_post)
         post.start()
         self.addCleanup(post.stop)
 
     def fake_post(self, url, headers, json=None, timeout=None):
         prompt = json["messages"][0]["content"]
-        if MARKER in prompt:
+        self.bodies.append(json)
+        if SUMMARY_MARKER in prompt:
+            self.calls.append("combined_summary")
+            self.summary_body = json
+            if self.summary_error:
+                raise self.summary_error
+            content = self.summary
+        elif MARKER in prompt:
             self.calls.append("combined")
             self.combined_body = json
             if self.combined_error:
@@ -98,7 +112,7 @@ class CombinedStepTest(TestCase):
         return response
 
     def run_workflow(self):
-        self.calls = []
+        self.calls, self.bodies = [], []
         results = self.episode.process_complete_workflow()
         self.episode.refresh_from_db()
         return results
@@ -120,10 +134,10 @@ class CombinedStepTest(TestCase):
         self.assertEqual(self.episode.summary, "single summary")
 
     @override_config(COMBINED_CALL_ENABLED=True)
-    def test_on_one_call_fills_every_field(self):
+    def test_on_two_calls_fill_every_field(self):
         results = self.run_workflow()
-        self.assertEqual(self.calls, ["combined", "script"])
-        self.assertEqual(self.episode.summary, "combined summary")
+        self.assertEqual(self.calls, ["combined_summary", "combined", "script"])
+        self.assertEqual(self.episode.summary, SUMMARY)
         self.assertEqual(self.episode.script_transcript, "Host: Hi.")
         self.assertEqual(
             self.state(),
@@ -142,6 +156,21 @@ class CombinedStepTest(TestCase):
         )
         self.assertEqual(self.episode.processing_status, "done")
 
+    @override_config(COMBINED_CALL_ENABLED=True, LLM_SERVICE_TIER="flex")
+    def test_the_tested_settings_are_the_defaults(self):
+        self.run_workflow()
+        for body in (self.summary_body, self.combined_body):
+            self.assertEqual(body["model"], "deepseek-ai/DeepSeek-V4-Flash-0731")
+            self.assertEqual(body["reasoning_effort"], "none")
+
+    def test_the_new_defaults_leave_todays_calls_alone(self):
+        self.assertFalse(config.COMBINED_CALL_ENABLED)
+        self.run_workflow()
+        self.assertEqual(len(self.bodies), 6)
+        for body in self.bodies:
+            self.assertEqual(body["model"], "deepseek-ai/DeepSeek-V4-Flash")
+            self.assertNotIn("reasoning_effort", body)
+
     @override_config(
         COMBINED_CALL_ENABLED=True,
         COMBINED_CALL_MODEL="vendor/model",
@@ -150,16 +179,19 @@ class CombinedStepTest(TestCase):
     )
     def test_model_and_reasoning_effort_come_from_config(self):
         self.run_workflow()
-        self.assertEqual(self.combined_body["model"], "vendor/model")
-        self.assertEqual(self.combined_body["reasoning_effort"], "low")
-        self.assertEqual(self.combined_body["service_tier"], "flex")
+        for body in (self.summary_body, self.combined_body):
+            self.assertEqual(body["model"], "vendor/model")
+            self.assertEqual(body["reasoning_effort"], "low")
+            self.assertEqual(body["service_tier"], "flex")
 
     @override_config(COMBINED_CALL_ENABLED=True)
     def test_only_the_failed_field_is_redone(self):
         self.answer["quotes"] = [{"text": "nobody ever said this sentence"}]
         self.run_workflow()
-        self.assertEqual(self.calls, ["combined", "script", "quotes"])
-        self.assertEqual(self.episode.summary, "combined summary")
+        self.assertEqual(
+            self.calls, ["combined_summary", "combined", "script", "quotes"]
+        )
+        self.assertEqual(self.episode.summary, SUMMARY)
         self.assertEqual(
             self.state(),
             (["Data"], ["Acme"], ["single quote text here"], ["Tech"]),
@@ -169,7 +201,7 @@ class CombinedStepTest(TestCase):
     def test_null_topic_is_an_answer(self):
         self.answer["topic_id"] = None
         results = self.run_workflow()
-        self.assertEqual(self.calls, ["combined", "script"])
+        self.assertEqual(self.calls, ["combined_summary", "combined", "script"])
         self.assertFalse(results["topics_assigned"])
         self.assertEqual(self.state()[3], [])
 
@@ -180,9 +212,37 @@ class CombinedStepTest(TestCase):
         results = self.run_workflow()
         self.assertEqual(
             self.calls,
-            ["combined", "tags", "script", "summary", "entities", "quotes", "topic"],
+            [
+                "combined_summary",
+                "combined",
+                "tags",
+                "script",
+                "entities",
+                "quotes",
+                "topic",
+            ],
         )
         self.assertEqual(results["errors"], [])
+        self.assertEqual(self.episode.summary, SUMMARY)
+
+    @override_config(COMBINED_CALL_ENABLED=True)
+    def test_failed_summary_call_redoes_only_the_summary(self):
+        self.summary_error = requests.exceptions.HTTPError(
+            response=Mock(status_code=400)
+        )
+        self.run_workflow()
+        self.assertEqual(
+            self.calls, ["combined_summary", "combined", "script", "summary"]
+        )
+        self.assertEqual(self.episode.summary, "single summary")
+
+    @override_config(COMBINED_CALL_ENABLED=True)
+    def test_thin_summary_is_redone(self):
+        self.summary = "Two people talk."
+        self.run_workflow()
+        self.assertEqual(
+            self.calls, ["combined_summary", "combined", "script", "summary"]
+        )
         self.assertEqual(self.episode.summary, "single summary")
 
     @override_config(COMBINED_CALL_ENABLED=True)
@@ -223,29 +283,39 @@ class CombinedStepTest(TestCase):
     @override_config(COMBINED_CALL_ENABLED=True)
     def test_unstorable_text_only_redoes_that_field(self):
         cases = (
-            ("summary", "good\x00summary", "summary"),
-            ("summary", "good \ud800 summary", "summary"),
-            ("entities", [{"name": "Acme\x00", "type": "PERSON"}], "entities"),
-            ("quotes", [{"text": "absorb data\x00lakes soon"}], "quotes"),
+            ("summary", "\x00"),
+            ("summary", "\ud800"),
+            ("entities", [{"name": "Acme\x00", "type": "PERSON"}]),
+            ("quotes", [{"text": "absorb data\x00lakes soon"}]),
         )
-        for key, value, redone in cases:
+        for key, value in cases:
             with self.subTest(value=repr(value)):
                 Episode.objects.get(pk=self.episode.pk).quotes.all().delete()
-                good = self.answer[key]
-                self.answer[key] = value
+                good = dict(self.answer)
+                if key == "summary":
+                    self.summary = f"{SUMMARY} {value}"
+                else:
+                    self.answer[key] = value
                 process_complete_workflow(self.episode.pk)
                 self.episode.refresh_from_db()
-                self.answer[key] = good
+                self.answer, self.summary = good, SUMMARY
                 self.assertEqual(self.episode.processing_status, "done")
-                self.assertIn(redone, self.calls)
+                self.assertIn(key, self.calls)
                 self.calls = []
 
     @override_config(COMBINED_CALL_ENABLED=True)
-    def test_soft_time_limit_is_not_swallowed(self):
+    def test_soft_time_limit_in_the_summary_call_is_not_swallowed(self):
+        self.summary_error = SoftTimeLimitExceeded()
+        with self.assertRaises(SoftTimeLimitExceeded):
+            self.run_workflow()
+        self.assertEqual(self.calls, ["combined_summary"])
+
+    @override_config(COMBINED_CALL_ENABLED=True)
+    def test_soft_time_limit_in_the_second_call_is_not_swallowed(self):
         self.combined_error = SoftTimeLimitExceeded()
         with self.assertRaises(SoftTimeLimitExceeded):
             self.run_workflow()
-        self.assertEqual(self.calls, ["combined"])
+        self.assertEqual(self.calls, ["combined_summary", "combined"])
 
     def publish_during(self, call):
         """A publisher transcript is saved while the named request is out."""
@@ -268,9 +338,14 @@ class CombinedStepTest(TestCase):
     @override_config(COMBINED_CALL_ENABLED=True)
     def test_transcript_arriving_during_the_combined_call_is_kept(self):
         self.publish_during("combined")
-        self.assertEqual(self.episode.summary, "combined summary")
+        self.assertEqual(self.episode.summary, SUMMARY)
+
+    @override_config(COMBINED_CALL_ENABLED=True)
+    def test_transcript_arriving_during_the_summary_call_is_kept(self):
+        self.publish_during("combined_summary")
+        self.assertEqual(self.episode.summary, SUMMARY)
 
     @override_config(COMBINED_CALL_ENABLED=True)
     def test_saving_the_summary_keeps_a_newer_transcript(self):
         self.publish_during("script")
-        self.assertEqual(self.episode.summary, "combined summary")
+        self.assertEqual(self.episode.summary, SUMMARY)

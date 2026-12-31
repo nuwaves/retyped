@@ -858,7 +858,7 @@ class Episode(
                 results["errors"].append("Failed to generate transcript")
                 self.mark_processing_failed("Failed to generate transcript")
                 return results
-        # With COMBINED_CALL_ENABLED, one call answers most of the steps below.
+        # With COMBINED_CALL_ENABLED, two calls answer most of the steps below.
         # combined is None when the switch is off, else the fields that passed;
         # any other field is made by its own call as before.
         combined = None

@@ -1,5 +1,5 @@
 """
-The database side of the combined call (see combined_analysis): gather what it
+The database side of the combined calls (see combined_analysis): gather what it
 needs from an episode and store the fields that passed validation.
 """
 
@@ -17,9 +17,9 @@ logger = logging.getLogger(__name__)
 
 def run(episode):
     """
-    {field: value} for the fields the combined call got right. Empty when it
-    could not be made, so every step runs on its own. Only Celery's soft time
-    limit is raised.
+    {field: value} for the fields the two combined calls got right. Empty when
+    they could not be made, so every step runs on its own. Only Celery's soft
+    time limit is raised.
     """
     from audio_processing.models.topic import Topic
 
@@ -44,17 +44,17 @@ def run(episode):
             episode_description=episode.description,
             reraise=(SoftTimeLimitExceeded,),
         )
-        # The call takes minutes. Some later steps save the whole episode, so
+        # The calls take minutes. Some later steps save the whole episode, so
         # pick up a publisher transcript that arrived meanwhile.
         episode.refresh_from_db(fields=["transcript", "transcript_source"])
     except SoftTimeLimitExceeded:
         raise
     except Exception:
-        logger.exception(f"Combined call broke for episode {episode.id}")
+        logger.exception(f"Combined calls broke for episode {episode.id}")
         return {}
     if result.errors:
         logger.warning(
-            f"Combined call for episode {episode.id}, redoing: {result.errors}"
+            f"Combined calls for episode {episode.id}, redoing: {result.errors}"
         )
     return result.values
 
@@ -85,7 +85,7 @@ def quotes(episode, items):
     """
     The episode's quotes. A rerun keeps the ones it has: a second pass picks
     them differently, so adding its picks would pile up near-duplicates.
-    items is None when the combined call's quotes did not pass.
+    items is None when the combined calls' quotes did not pass.
     """
     existing = list(episode.quotes.all())
     if existing:

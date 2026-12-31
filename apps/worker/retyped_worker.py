@@ -58,6 +58,10 @@ CHUNK_MIN_SECONDS = 8
 CHUNK_MAX_SECONDS = 20
 CHUNK_TIMEOUT = 10 * 60
 RENEW_SECONDS = 5 * 60
+# The server's lease, if a claim doesn't say. The diarizer is stopped once this
+# share of it has passed without a successful renewal.
+LEASE_SECONDS = 30 * 60
+LEASE_SHARE = 0.9
 POLL_SECONDS = 60
 AUDIO_FORMATS = "mp3,aac,mov,ogg,wav,flac,matroska"
 FFMPEG_LIMIT = 4 * 60 * 60
@@ -73,7 +77,10 @@ MAX_SAVED_BYTES = 2_000_000
 MAX_SAVED_AGE = 7 * 24 * 60 * 60
 # Speaker diarization, when configured. Memory grows with the length of the
 # audio (about 1.7 GB for 97 minutes), so long episodes are left unlabelled.
-DIARIZE_TIMEOUT = 60 * 60
+# How long it may run: a share of the audio's length (under load a Pi 5 managed
+# only about twice real time), and never less than the floor.
+DIARIZE_MIN_TIMEOUT = 20 * 60
+DIARIZE_TIMEOUT_PER_SECOND = 0.75
 DIARIZE_MAX_SECONDS = 3 * 60 * 60
 MAX_DIARIZER_OUTPUT = 5_000_000
 # The same limit as the server's.
@@ -546,15 +553,19 @@ def speaker_turns(segments):
 class Diarizer:
     """NeMo-Speech.cpp's diarizer in offline mode, run as a separate command."""
 
-    def __init__(
-        self, command, model, timeout=DIARIZE_TIMEOUT, max_seconds=DIARIZE_MAX_SECONDS
-    ):
+    def __init__(self, command, model, timeout=None, max_seconds=DIARIZE_MAX_SECONDS):
         self.command = command
         self.model = model
         self.timeout = timeout
         self.max_seconds = max_seconds
 
-    def turns(self, path, cancel):
+    def time_limit(self, seconds):
+        """How long the diarizer may run on this much audio; timeout overrides."""
+        if self.timeout is not None:
+            return self.timeout
+        return max(DIARIZE_MIN_TIMEOUT, DIARIZE_TIMEOUT_PER_SECOND * seconds)
+
+    def turns(self, path, cancel, expired=None):
         """
         Speaker turns for the audio at path, or None if they can't be had:
         the transcript matters more than its labels.
@@ -567,7 +578,8 @@ class Diarizer:
             # 16-bit mono behind a header of well under a second.
             if os.path.getsize(wav) > (self.max_seconds + 0.5) * RATE * 2:
                 raise ValueError("audio is too long to diarize")
-            self._run(wav, output, cancel)
+            seconds = os.path.getsize(wav) / (RATE * 2)
+            self._run(wav, output, cancel, self.time_limit(seconds), expired)
             with open(output, "rb") as f:
                 return speaker_turns(parse_diarization(f.read(MAX_DIARIZER_OUTPUT)))
         except Cancelled:
@@ -584,7 +596,8 @@ class Diarizer:
                 with contextlib.suppress(OSError):
                     os.remove(name)
 
-    def _run(self, wav, output, cancel):
+    def _run(self, wav, output, cancel, limit=None, expired=None):
+        """expired: set once the lease may have lapsed."""
         command = [self.command, "diarize", wav, "--model", self.model]
         # Not --offline, which refuses audio over about six minutes.
         command += ["--preset", "v3-offline", "--format", "json"]
@@ -602,12 +615,16 @@ class Diarizer:
                     open(f"/proc/{process.pid}/oom_score_adj", "w") as f,
                 ):
                     f.write("1000")
-                deadline = time.monotonic() + self.timeout
+                if limit is None:
+                    limit = self.time_limit(os.path.getsize(wav) / (RATE * 2))
+                deadline = time.monotonic() + limit
                 while process.poll() is None:
                     if cancel.wait(0.2):
                         raise Cancelled()
                     if time.monotonic() > deadline:
                         raise TimeoutError("the diarizer took too long")
+                    if expired is not None and expired.is_set():
+                        raise TimeoutError("the lease could not be renewed")
                     if os.path.getsize(output) > MAX_DIARIZER_OUTPUT:
                         raise ValueError("the diarizer printed too much")
             finally:
@@ -668,10 +685,10 @@ class Engine:
         self.processes = processes
         self.pool = None
 
-    def transcribe(self, path, cancel, diarize=False):
+    def transcribe(self, path, cancel, diarize=False, expired=None):
         turns = None
         if diarize and self.diarizer is not None:
-            turns = self.diarizer.turns(path, cancel)
+            turns = self.diarizer.turns(path, cancel, expired)
         if self.pool is None:
             self.pool = futures.ProcessPoolExecutor(
                 self.processes,
@@ -790,11 +807,12 @@ class Api:
         return True
 
     def renew(self, job):
+        """True or False as Retyped answers, None if it couldn't be asked."""
         try:
             return self._job(job, "renew")
         except (Unreachable, ApiError) as e:
             log.warning("Could not renew the lease: %s", e)
-            return True
+            return None
 
     def submit(self, job, segments, model):
         return self._job(job, "transcript", segments=segments, model=model)
@@ -999,17 +1017,25 @@ def run_job(
         return "failed"
 
     done, cancel, lost = threading.Event(), threading.Event(), threading.Event()
+    expired = threading.Event()
+    lease = job.get("lease_seconds") or LEASE_SECONDS
 
     def keep_lease():
-        renewed = time.monotonic()
+        renewed = confirmed = time.monotonic()
         while not done.wait(min(renew_every, 0.5)):
             if stop.is_set():
                 cancel.set()
             if time.monotonic() - renewed >= renew_every:
                 renewed = time.monotonic()
-                if not api.renew(job):
+                answer = api.renew(job)
+                if answer:
+                    confirmed = renewed
+                    expired.clear()
+                elif answer is not None:
                     lost.set()
                     cancel.set()
+            if time.monotonic() - confirmed >= lease * LEASE_SHARE:
+                expired.set()
 
     keeper = threading.Thread(target=keep_lease, daemon=True)
     keeper.start()
@@ -1021,7 +1047,7 @@ def run_job(
                     download(job["audio_url"], path, MAX_BYTES, cancel=cancel)
                     # The server asks for speaker labels job by job.
                     asked = job.get("diarize") is True
-                    options = {"diarize": True} if asked else {}
+                    options = {"diarize": True, "expired": expired} if asked else {}
                     segments = transcribe(path, cancel, **options)
                 if not segments:
                     raise NoSpeech("no speech found")

@@ -241,6 +241,8 @@ if CELERY_BROKER_URL.startswith("redis"):
 
 # Constance settings
 CHAT_MODEL = "deepseek-ai/DeepSeek-V4-Flash"
+# The model the two-call analysis was tested with.
+COMBINED_MODEL = "deepseek-ai/DeepSeek-V4-Flash-0731"
 CONSTANCE_CONFIG = {
     "DEFAULT_MODEL": (CHAT_MODEL, "Model for tags, entities and quotes"),
     "SUMMARY_MODEL": (CHAT_MODEL, "Model to use for generating summaries"),
@@ -248,13 +250,14 @@ CONSTANCE_CONFIG = {
     "SPEAKER_MODEL": (CHAT_MODEL, "Model to use for speaker diarization"),
     "COMBINED_CALL_ENABLED": (
         False,
-        "Ask for summary, tags, entities, quotes and topic in one LLM call. A "
-        "field that comes back invalid is redone with its own call.",
+        "Get the summary from one LLM call and tags, entities, quotes and topic "
+        "from a second. A field that comes back invalid is redone with its own "
+        "call.",
     ),
-    "COMBINED_CALL_MODEL": (CHAT_MODEL, "Model for the combined call"),
+    "COMBINED_CALL_MODEL": (COMBINED_MODEL, "Model for the two combined calls"),
     "COMBINED_CALL_REASONING_EFFORT": (
-        "",
-        "reasoning_effort sent with the combined call. Default leaves it out.",
+        "none",
+        "reasoning_effort sent with the two combined calls. Default leaves it out.",
         "reasoning_effort",
     ),
     "TEXT_TO_SPEECH_MODEL": (

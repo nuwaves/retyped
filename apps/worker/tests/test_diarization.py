@@ -196,6 +196,8 @@ if mode == "fail":
     sys.exit(3)
 if mode == "hang":
     time.sleep(60)
+if mode == "slow":
+    time.sleep(2)
 if mode == "garbage":
     print("boom")
 elif mode == "huge":
@@ -332,6 +334,8 @@ class RunJobTest(unittest.TestCase):
             seen = []
 
             def transcribe(path, cancel, **kwargs):
+                if "expired" in kwargs:
+                    self.assertFalse(kwargs.pop("expired").is_set())
                 seen.append(kwargs)
                 return [{"start": 0, "end": 1, "text": "hi"}]
 
@@ -347,6 +351,97 @@ class RunJobTest(unittest.TestCase):
                     download=lambda *a, **k: None,
                 )
             self.assertEqual(seen, [expected], job)
+
+
+class TimeLimitTest(unittest.TestCase):
+    """No ffmpeg needed: these run the fake diarizer on a WAV directly."""
+
+    setUp = DiarizerCase.setUp
+    diarizer = DiarizerCase.diarizer
+
+    def test_it_grows_with_the_audio_and_has_a_floor(self):
+        diarizer = w.Diarizer("/x", "m.gguf")
+        self.assertEqual(diarizer.time_limit(60), 20 * 60)
+        self.assertEqual(diarizer.time_limit(97 * 60), 97 * 45)
+        self.assertEqual(diarizer.time_limit(3 * 60 * 60), 135 * 60)
+        # Room to spare on the longest audio at twice real time.
+        longest = w.DIARIZE_MAX_SECONDS
+        self.assertGreater(diarizer.time_limit(longest), longest / 2 * 1.4)
+
+    def test_a_configured_limit_wins(self):
+        diarizer = w.Diarizer("/x", "m.gguf", timeout=7)
+        self.assertEqual(diarizer.time_limit(3 * 60 * 60), 7)
+
+    def test_the_run_is_stopped_at_the_limit_for_its_length(self):
+        output = self.audio + ".json"
+        started = time.monotonic()
+        with (
+            mock.patch.object(w, "DIARIZE_MIN_TIMEOUT", 0),
+            # 6 seconds of audio: stopped after about 1.
+            mock.patch.object(w, "DIARIZE_TIMEOUT_PER_SECOND", 1 / 6),
+            self.assertRaisesRegex(TimeoutError, "too long"),
+        ):
+            self.diarizer("hang")._run(self.audio, output, threading.Event())
+        self.assertLess(time.monotonic() - started, 20)
+
+
+class LeaseTest(unittest.TestCase):
+    """The diarizer under run_job's lease renewal."""
+
+    setUp = DiarizerCase.setUp
+    diarizer = DiarizerCase.diarizer
+
+    def run_job(self, mode, renew, lease_seconds):
+        diarizer = self.diarizer(mode)
+        self.ended = None
+        wav = shutil.copy(self.audio, self.audio + ".wav")
+
+        def transcribe(path, cancel, diarize, expired):
+            try:
+                diarizer._run(wav, wav + ".json", cancel, 30, expired)
+                self.ended = "finished"
+            except TimeoutError as e:
+                self.ended = str(e)
+            return [{"start": 0, "end": 1, "text": "hi"}]
+
+        api = mock.Mock()
+        api.submit.return_value = True
+        api.renew.return_value = renew
+        job = {"job_id": 1, "lease_id": "l", "audio_url": "u", "diarize": True}
+        with tempfile.TemporaryDirectory() as cache:
+            started = time.monotonic()
+            result = w.run_job(
+                api,
+                {**job, "lease_seconds": lease_seconds},
+                transcribe,
+                cache,
+                threading.Event(),
+                download=lambda *a, **k: None,
+                renew_every=0.1,
+            )
+        self.assertLess(time.monotonic() - started, 20)
+        return result
+
+    def test_a_renewed_lease_lets_it_run_past_the_first_lease(self):
+        self.assertEqual(self.run_job("slow", True, 1), "submitted")
+        self.assertEqual(self.ended, "finished")
+
+    def test_a_lost_lease_stops_it(self):
+        self.assertEqual(self.run_job("hang", False, 60), "lost")
+
+    def test_it_stops_before_a_lease_that_cannot_be_renewed_runs_out(self):
+        result = self.run_job("hang", None, 2)
+        self.assertEqual(self.ended, "the lease could not be renewed")
+        # The transcript is still sent, without speakers.
+        self.assertEqual(result, "submitted")
+
+    def test_renew_says_when_it_could_not_ask(self):
+        api = w.Api("https://example.com", "t", "w")
+        with (
+            mock.patch.object(api, "_post", side_effect=w.Unreachable("down")),
+            self.assertLogs(w.log, "WARNING"),
+        ):
+            self.assertIsNone(api.renew({"job_id": 1, "lease_id": "l"}))
 
 
 class ConfigTest(unittest.TestCase):
@@ -370,7 +465,7 @@ class ConfigTest(unittest.TestCase):
                     "RETYPED_WORKER_DIARIZE_TIMEOUT": "soon",
                 }
             )
-        self.assertEqual(diarizer.timeout, w.DIARIZE_TIMEOUT)
+        self.assertIsNone(diarizer.timeout)
 
 
 if __name__ == "__main__":
