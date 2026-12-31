@@ -12,7 +12,8 @@ import requests
 from django.conf import settings
 from django.contrib import admin, messages
 from django.core.paginator import Paginator
-from django.db.models import Count, Q
+from django.db.models import Case, Count, F, Q, When
+from django.db.models.functions import Coalesce, Greatest
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
@@ -73,6 +74,27 @@ def _new_unprocessed():
     )
 
 
+def _activity_at():
+    """
+    When processing last finished or failed, for ordering. Not updated_at, which
+    every feed refresh moves. Failures aren't timestamped, so a failed episode
+    uses the start of its last attempt, or when it was queued if that is later
+    (it failed before starting). Its processing_completed_at, if any, is from an
+    earlier success.
+    """
+    return Case(
+        When(processing_status=Status.DONE, then=F("processing_completed_at")),
+        # Coalesce both ways: on some databases Greatest is null if either is.
+        When(
+            processing_status=Status.FAILED,
+            then=Greatest(
+                Coalesce("processing_started_at", "processing_queued_at"),
+                Coalesce("processing_queued_at", "processing_started_at"),
+            ),
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Dashboard
 # ---------------------------------------------------------------------------
@@ -104,8 +126,10 @@ def dashboard_context():
     new_unprocessed = _new_unprocessed()
     recent = (
         Episode.objects.filter(processing_status__in=[Status.DONE, Status.FAILED])
+        .annotate(activity_at=_activity_at())
+        .filter(activity_at__isnull=False)
         .select_related("podcast")
-        .order_by("-updated_at")[:15]
+        .order_by("-activity_at", "-id")[:15]
     )
     return {
         "stats": stats,
@@ -326,8 +350,10 @@ def processing_queue(request):
             "processing_started_at"
         )
     elif tab == "failed":
-        episodes = episodes.filter(processing_status=Status.FAILED).order_by(
-            "-updated_at"
+        episodes = (
+            episodes.filter(processing_status=Status.FAILED)
+            .annotate(activity_at=_activity_at())
+            .order_by(F("activity_at").desc(nulls_last=True), "-id")
         )
     else:
         episodes = episodes.filter(
