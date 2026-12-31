@@ -15,7 +15,7 @@ import re
 
 from constance import config
 
-from audio_processing.prompts import get_speaker_names_prompt
+from audio_processing.prompts import get_speaker_names_prompt, usual_hosts_note
 
 logger = logging.getLogger(__name__)
 
@@ -85,24 +85,28 @@ def _contains(text, word):
     )
 
 
-def mentioned(name, evidence, show_name=""):
+def mentioned(name, evidence, show_name="", hosts=()):
     """
     Was this person in what the model was shown? Their surname must appear,
     or their first name must be in the show's name ("Dwarkesh Podcast").
-    Guards against invented names for speakers nobody introduces.
+    Guards against invented names for speakers nobody introduces. A host staff
+    listed for the show counts too, but only by their whole name.
     """
     words = name.split()
+    full_name = " ".join(words).casefold()
+    if any(full_name == " ".join(host.split()).casefold() for host in hosts):
+        return True
     return bool(
         _contains(evidence, words[-1])
         or (len(words) > 1 and _contains(show_name, words[0]))
     )
 
 
-def parse_names(content, labels, evidence=None, show_name=""):
+def parse_names(content, labels, evidence=None, show_name="", hosts=()):
     """
     Read the model's {"Speaker 1": "Name" | null} answer. Keeps only labels
     that were asked about and plausible names that appear in the evidence
-    (the prompt) when given; anything else stays generic.
+    (the prompt) or the show's hosts when given; anything else stays generic.
     """
     if not content:
         return None
@@ -127,7 +131,7 @@ def parse_names(content, labels, evidence=None, show_name=""):
             and ":" not in name
             and not GENERIC_LABEL.match(name)
             and name.lower() not in NOT_A_NAME
-            and (evidence is None or mentioned(name, evidence, show_name))
+            and (evidence is None or mentioned(name, evidence, show_name, hosts))
         ):
             names[label] = name
     return names
@@ -165,9 +169,16 @@ def name_speakers(episode):
         temperature=0.1,
     )
     # Descriptions and transcript lines only, not the prompt's own example.
+    # The hosts line is left out so a namesake isn't accepted on a shared
+    # surname; listed hosts are matched by their whole name instead.
     evidence = prompt.split("\nGuidelines:")[0]
+    hosts_note = usual_hosts_note(episode.podcast)
     names = parse_names(
-        content, samples, evidence=evidence, show_name=episode.podcast.name
+        content,
+        samples,
+        evidence=evidence.replace(hosts_note, ""),
+        show_name=episode.podcast.name,
+        hosts=getattr(episode.podcast, "host_names", ()),
     )
     if names is None:
         logger.warning(f"Could not read speaker names for episode {episode.id}")

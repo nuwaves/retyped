@@ -60,7 +60,17 @@ class PodcastAdmin(ImportExportModelAdmin):
     fieldsets = (
         (
             "Basic Information",
-            {"fields": ("name", "slug", "url", "description", "is_active", "tags")},
+            {
+                "fields": (
+                    "name",
+                    "slug",
+                    "url",
+                    "description",
+                    "hosts",
+                    "is_active",
+                    "tags",
+                )
+            },
         ),
         (
             "Processing",
