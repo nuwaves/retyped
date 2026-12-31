@@ -22,6 +22,7 @@ from django.utils import timezone
 from audio_processing.models.episode import Episode
 from audio_processing.models.mixins.audio_chunking import extract_segments
 from audio_processing.models.transcription_job import TranscriptionJob as Job
+from audio_processing.speaker_names import DIARIZED_SOURCE, diarized_transcript
 from audio_processing.transcript_manager import (
     apply_publisher_transcript,
     best_publisher_transcript,
@@ -199,7 +200,7 @@ def _lease(episode_id, base, kind, worker, publishes_cache):
     audio_url = audio_download_url(
         episode.s3_audio_url, AUDIO_URL_SECONDS
     ) or episode.clean_url(episode.raw_audio_url)
-    return {
+    claimed = {
         "job_id": job.pk,
         "lease_id": job.lease_id,
         "lease_seconds": LEASE_SECONDS,
@@ -210,6 +211,14 @@ def _lease(episode_id, base, kind, worker, publishes_cache):
             int(episode.duration.total_seconds()) if episode.duration else None
         ),
     }
+    if _labels_speakers(kind):
+        claimed["diarize"] = True
+    return claimed
+
+
+def _labels_speakers(kind):
+    """Backlog episodes keep the LLM script: diarizing them takes too long."""
+    return kind == Job.KIND_QUEUED and config.SPEAKER_DIARIZATION_ENABLED
 
 
 def renew(job_id, lease_id):
@@ -296,6 +305,8 @@ def submit(job_id, lease_id, segments, model_name):
     Save a worker's transcript. segments are already validated.
     Returns "accepted", "duplicate", or None when the lease no longer counts.
     """
+    # One label (or None) for each segment extract_segments keeps.
+    labels = [s.get("speaker") for s in segments if s["text"].strip()]
     segments = extract_segments({"segments": segments})
     with transaction.atomic():
         episode, job = _lock(job_id)
@@ -323,9 +334,21 @@ def submit(job_id, lease_id, segments, model_name):
         ):
             return None
 
-        episode.transcript = " ".join(segment["text"] for segment in segments)
+        transcript = " ".join(segment["text"] for segment in segments)
+        source = ""
+        # Labels count only when every piece of text has one.
+        if _labels_speakers(job.kind) and all(labels):
+            segments = [
+                {**segment, "speaker": speaker}
+                for segment, speaker in zip(segments, labels, strict=True)
+            ]
+            # With one speaker there are no turns to keep.
+            if len(set(labels)) > 1:
+                transcript = diarized_transcript(segments)
+                source = DIARIZED_SOURCE
+        episode.transcript = transcript
         episode.transcript_segments = segments
-        episode.transcript_source = ""
+        episode.transcript_source = source
         episode.save(
             update_fields=[
                 "transcript",

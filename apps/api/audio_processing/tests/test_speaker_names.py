@@ -175,3 +175,38 @@ class ScriptStepTest(SimpleTestCase):
         ):
             self.assertIsNone(ep.generate_speaker_script())
         ep.save.assert_not_called()
+
+
+class DiarizedNamesNeedEvidenceTest(StubConfigTestCase):
+    """Publisher labels are kept as before; diarized ones must be shown."""
+
+    TEXT = (
+        "Speaker 1: Today we discuss Ada Lovelace and her notes.\n\n"
+        "Speaker 2: Her notes are a remarkable piece of work."
+    )
+    REPLY = '{"Speaker 2": "Ada Lovelace"}'
+
+    def script(self, source):
+        ep = episode(transcript=self.TEXT, source=source)
+        ep.get_groq_completion.return_value = self.REPLY
+        return sn.name_speakers(ep)
+
+    def test_a_mentioned_person_is_not_named_on_a_diarized_transcript(self):
+        self.assertEqual(self.script(sn.DIARIZED_SOURCE), self.TEXT)
+
+    def test_publisher_transcripts_are_unchanged(self):
+        self.assertIn("\n\nAda Lovelace: Her notes", self.script("publisher:json"))
+
+    def test_other_evidence_is_put_to_the_model_and_checked(self):
+        text = (
+            "Speaker 1: Our next voice needs no introduction, Ada Lovelace.\n\n"
+            "Speaker 2: It is a pleasure to be with all of you."
+        )
+        check = '{"Ada Lovelace": {"label": "Speaker 2", "excerpt": 1}}'
+        for second, named in ((check, True), (None, False), ("{}", False)):
+            with self.subTest(second):
+                ep = episode(transcript=text, source=sn.DIARIZED_SOURCE)
+                ep.get_groq_completion.side_effect = [self.REPLY, second]
+                script = sn.name_speakers(ep)
+                self.assertEqual("\n\nAda Lovelace: It is" in script, named)
+                self.assertEqual(ep.get_groq_completion.call_count, 2)

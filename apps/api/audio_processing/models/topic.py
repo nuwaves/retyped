@@ -49,6 +49,28 @@ class Topic(models.Model, GroqMixin):
             cls.set_episode_topics(episode)
         return
 
+    @staticmethod
+    def prompt_list(topics):
+        """The topics as the model sees them."""
+        return [
+            {
+                "id": topic.id,
+                "name": topic.name,
+                "description": topic.description
+                or ", ".join((topic.top_words or [])[:10]),
+            }
+            for topic in topics
+        ]
+
+    @staticmethod
+    def episode_text(episode):
+        """Title and show notes, "" when the episode has neither."""
+        return "\n\n".join(
+            part
+            for part in (episode.title, episode.description, episode.content_encoded)
+            if part
+        )[:MAX_EPISODE_TEXT_CHARS]
+
     @classmethod
     def set_episode_topics(cls, episode):
         """
@@ -67,20 +89,8 @@ class Topic(models.Model, GroqMixin):
             logger.info("No topics available to tag episodes")
             return None
 
-        topic_list = [
-            {
-                "id": topic.id,
-                "name": topic.name,
-                "description": topic.description
-                or ", ".join((topic.top_words or [])[:10]),
-            }
-            for topic in topics
-        ]
-        episode_text = "\n\n".join(
-            part
-            for part in (episode.title, episode.description, episode.content_encoded)
-            if part
-        )[:MAX_EPISODE_TEXT_CHARS]
+        topic_list = cls.prompt_list(topics)
+        episode_text = cls.episode_text(episode)
 
         response = topics[0].get_groq_completion(
             get_topic_selection_prompt(topic_list, episode_text),

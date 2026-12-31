@@ -21,6 +21,7 @@ MAX_BODY_BYTES = 2_000_000
 MAX_SEGMENTS = 20_000
 MAX_SEGMENT_CHARS = 20_000
 MAX_SECONDS = 24 * 60 * 60
+MAX_SPEAKERS = 20
 
 
 class BadRequest(ValueError):
@@ -109,8 +110,13 @@ def _segments(value):
             raise BadRequest("text must not contain NUL.")
         previous = start
         spoken = spoken or bool(text.strip())
-        # Anything else, speaker labels included, is dropped.
-        segments.append({"start": start, "end": end, "text": text})
+        segment = {"start": start, "end": end, "text": text}
+        # A bad label is dropped, not refused: the text is worth keeping.
+        # Anything else is dropped too.
+        speaker = item.get("speaker")
+        if type(speaker) is int and 1 <= speaker <= MAX_SPEAKERS:
+            segment["speaker"] = speaker
+        segments.append(segment)
     if not spoken:
         raise BadRequest("The transcript is empty.")
     return segments

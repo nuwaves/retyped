@@ -7,7 +7,7 @@ HTTPS requests; nothing listens.
 It claims an episode from the API, downloads the audio, cuts it at quiet spots
 into pieces of at most 20 seconds (the segment timestamps are those piece
 boundaries), runs 4 single-threaded model processes and submits the segments.
-There are no speaker labels.
+There are no speaker labels unless you set up a diarizer (below).
 
 ## Install
 
@@ -43,6 +43,47 @@ Check the model without touching the API:
 ```bash
 python3 -I /opt/retyped-worker/retyped_worker.py --self-test some-audio.mp3
 ```
+
+## Speaker labels (optional)
+
+With a diarizer configured, and `SPEAKER_DIARIZATION_ENABLED` on in the API,
+newly queued episodes are first split by speaker. The audio is then cut at the
+speaker turns (turns under 1.5 s stay with the one around them, a turn may move
+up to 1 s to fall in a pause, long turns are cut at quiet spots as before) and each segment says who spoke. The diarizer is
+[NeMo-Speech.cpp](https://github.com/NVIDIA-NeMo/NeMo-Speech.cpp) 0.4.0 with
+the 8-bit Nemotron 3 diarization model, run as
+
+```bash
+nemo-speech diarize audio.wav --model model.q8.gguf --preset v3-offline --format json
+```
+
+Don't use `--offline`: it refuses audio over about 6 minutes. The preset is for
+V3 (Nemotron 3) models. To check the installed binary and model on 7 minutes of
+generated audio, run the tests with the two variables below set
+(`python -m unittest tests.test_diarization` in `apps/worker`, needs ffmpeg).
+
+Unpack the release for your machine and put the model next to it, readable by
+all (for example under `/opt/retyped-worker`), then
+`sudo systemctl edit retyped-worker`:
+
+```ini
+[Service]
+Environment=RETYPED_WORKER_DIARIZER=/opt/retyped-worker/nemo-speech/bin/nemo-speech
+Environment=RETYPED_WORKER_DIARIZER_MODEL=/opt/retyped-worker/diarizer.q8.gguf
+```
+
+Check it with `--self-test` (run with the same two variables): each line shows
+the speaker number.
+
+If the diarizer is missing, fails, runs out of memory or time, the episode is
+transcribed without labels. On a Raspberry Pi 5 a 97-minute episode took 21
+minutes and 1.7 GB; memory grows with length, so episodes over 3 hours are not
+diarized. Under load it has run at only about twice real time, so the diarizer
+may take three quarters of the audio's length, and at least 20 minutes (135
+minutes for 3 hour audio). The worker keeps renewing its lease meanwhile. It
+stops the diarizer if Retyped takes the lease back, or if no renewal has got
+through for 27 minutes of the 30 minute lease (the episode is then transcribed
+without labels). Backlog episodes and Groq fallbacks are never diarized.
 
 ## Name resolution
 
@@ -87,6 +128,10 @@ URL is on a private network.
 | `RETYPED_WORKER_STATE` | the systemd state directory, else `/var/lib/retyped-worker` |
 | `RETYPED_WORKER_PROCESSES` | `4` |
 | `RETYPED_WORKER_NAME` | the hostname |
+| `RETYPED_WORKER_DIARIZER` | unset: no speaker labels |
+| `RETYPED_WORKER_DIARIZER_MODEL` | unset: no speaker labels |
+| `RETYPED_WORKER_DIARIZE_TIMEOUT` | unset: 0.75 s per second of audio, at least 1200 s. A number is a fixed limit |
+| `RETYPED_WORKER_DIARIZE_MAX_SECONDS` | `10800` (longest audio to diarize) |
 
 ## Server side
 
@@ -103,6 +148,7 @@ The rest is in the admin's Constance settings:
 | `WORKER_BACKLOG_ENABLED` | off | older episodes, newest first, never Groq |
 | `WORKER_BACKLOG_LLM_STEPS` | off | run the LLM steps after a backlog transcript |
 | `WORKER_BACKLOG_PAUSED_PODCASTS` | off | include paused podcasts |
+| `SPEAKER_DIARIZATION_ENABLED` | off | label speakers on newly queued episodes |
 
 The fallback runs with the Groq batch task, every 15 minutes.
 

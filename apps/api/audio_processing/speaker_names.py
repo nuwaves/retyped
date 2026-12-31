@@ -1,7 +1,7 @@
 """
 Name the speakers in a transcript that already marks who is talking.
 
-Publisher transcripts (see transcript_manager) arrive with turns labelled
+Diarized worker transcripts and publisher transcripts (see transcript_manager) arrive with turns labelled
 "Speaker 1:", "Speaker 2:" and so on. Rewriting the whole transcript with an
 LLM to add names is slow, costly and lets the model move lines between
 speakers. Instead the LLM sees a few lines from each speaker plus the show
@@ -12,16 +12,28 @@ replaced in code. Who said what stays exactly as the publisher marked it.
 import json
 import logging
 import re
+from itertools import groupby
 
 from constance import config
 
-from audio_processing.prompts import get_speaker_names_prompt
+from audio_processing.prompts import (
+    get_speaker_check_prompt,
+    get_speaker_names_prompt,
+)
+from audio_processing.speaker_evidence import (
+    excerpts,
+    judged_names,
+    one_label_each,
+    verified_names,
+)
 
 logger = logging.getLogger(__name__)
 
 # "Speaker 3: ..." or "John Coogan: ..." opening a paragraph.
 TURN = re.compile(r"^([^:\n]{1,60}):\s", re.MULTILINE)
 GENERIC_LABEL = re.compile(r"^(Speaker \d+|Unknown)$")
+# Our own speech-to-text, cut at speaker turns by the worker's diarizer.
+DIARIZED_SOURCE = "worker:diarized"
 
 # Opening of the episode, where hosts usually introduce themselves and guests.
 INTRO_CHARS = 6000
@@ -42,13 +54,26 @@ def turns(transcript):
     return result
 
 
+def diarized_transcript(segments):
+    """
+    "Speaker N: text" paragraphs from labelled segments, one per turn.
+    Whitespace inside the text is collapsed so it can't start a paragraph.
+    """
+    paragraphs = []
+    for speaker, run in groupby(segments, key=lambda s: s["speaker"]):
+        words = " ".join(word for s in run for word in s["text"].split())
+        paragraphs.append(f"Speaker {speaker}: {words}")
+    return "\n\n".join(paragraphs)
+
+
 def has_speaker_turns(episode):
     """
-    Is this a publisher transcript where every paragraph names its speaker?
-    Speech-to-text transcripts are one block of text and still need the
-    full rewrite.
+    Is this a publisher or diarized transcript where every paragraph names its
+    speaker? Other speech-to-text transcripts are one block of text and still
+    need the full rewrite.
     """
-    if not (episode.transcript_source or "").startswith("publisher:"):
+    source = episode.transcript_source or ""
+    if not (source.startswith("publisher:") or source == DIARIZED_SOURCE):
         return False
     parsed = turns(episode.transcript or "")
     return bool(parsed) and len({label for label, _ in parsed}) > 1
@@ -144,6 +169,30 @@ def apply_names(transcript, names):
     return TURN.sub(rename, transcript)
 
 
+def evidenced_names(episode, parsed, proposed):
+    """
+    The proposed names a diarized transcript supports: set phrases first, then
+    one more model call over the other places those names are said. A failed
+    call only means fewer names.
+    """
+    show = episode.podcast.name
+    names = verified_names(parsed, proposed, show_name=show)
+    left = sorted(set(proposed.values()) - set(names.values()))
+    found = excerpts(parsed, left, show_name=show)
+    if not found:
+        return names
+    asked = sorted({excerpt["name"] for excerpt in found})
+    content = episode.get_groq_completion(
+        prompt=get_speaker_check_prompt(episode, asked, found),
+        model=getattr(config, "SPEAKER_MODEL", None),
+        max_tokens=NAMES_MAX_TOKENS,
+        temperature=0.1,
+    )
+    for label, name in judged_names(content, parsed, found, show_name=show).items():
+        names.setdefault(label, name)
+    return one_label_each(names)
+
+
 def name_speakers(episode):
     """
     Build the speaker script for a transcript with marked turns. Returns the
@@ -172,6 +221,9 @@ def name_speakers(episode):
     if names is None:
         logger.warning(f"Could not read speaker names for episode {episode.id}")
         return None
+    if episode.transcript_source == DIARIZED_SOURCE:
+        # Speech-to-text turns: the model's names are only proposals.
+        names = evidenced_names(episode, parsed, names)
     unnamed = sorted(set(samples) - set(names))
     logger.info(
         f"Matched speakers for episode {episode.id}: {names}"

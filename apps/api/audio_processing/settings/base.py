@@ -241,11 +241,25 @@ if CELERY_BROKER_URL.startswith("redis"):
 
 # Constance settings
 CHAT_MODEL = "deepseek-ai/DeepSeek-V4-Flash"
+# The model the two-call analysis was tested with.
+COMBINED_MODEL = "deepseek-ai/DeepSeek-V4-Flash-0731"
 CONSTANCE_CONFIG = {
     "DEFAULT_MODEL": (CHAT_MODEL, "Model for tags, entities and quotes"),
     "SUMMARY_MODEL": (CHAT_MODEL, "Model to use for generating summaries"),
     "TAG_MODEL": (CHAT_MODEL, "Model to use for picking topics"),
     "SPEAKER_MODEL": (CHAT_MODEL, "Model to use for speaker diarization"),
+    "COMBINED_CALL_ENABLED": (
+        False,
+        "Get the summary from one LLM call and tags, entities, quotes and topic "
+        "from a second. A field that comes back invalid is redone with its own "
+        "call.",
+    ),
+    "COMBINED_CALL_MODEL": (COMBINED_MODEL, "Model for the two combined calls"),
+    "COMBINED_CALL_REASONING_EFFORT": (
+        "none",
+        "reasoning_effort sent with the two combined calls. Default leaves it out.",
+        "reasoning_effort",
+    ),
     "TEXT_TO_SPEECH_MODEL": (
         "whisper-large-v3-turbo",
         "Model to use for text-to-speech synthesis",
@@ -299,6 +313,12 @@ CONSTANCE_CONFIG = {
         False,
         "Include paused (inactive) podcasts in the backlog.",
     ),
+    "SPEAKER_DIARIZATION_ENABLED": (
+        False,
+        "Ask the worker to label speakers on newly queued episodes (needs a "
+        "diarizer on the worker). Labelled transcripts only need their speakers "
+        "named, not a full LLM rewrite.",
+    ),
     "LLM_SERVICE_TIER": (
         "flex",
         "DeepInfra service tier for the LLM steps. Flex is 0.8x the price but "
@@ -325,6 +345,20 @@ CONSTANCE_ADDITIONAL_FIELDS = {
                 ("batch", "Batch"),
                 ("realtime", "Realtime"),
                 ("worker", "Worker (mt1), Groq as backup"),
+            ),
+        },
+    ],
+    "reasoning_effort": [
+        "django.forms.fields.ChoiceField",
+        {
+            "widget": "django.forms.Select",
+            "required": False,
+            "choices": (
+                ("", "Default"),
+                ("none", "None"),
+                ("low", "Low"),
+                ("medium", "Medium"),
+                ("high", "High"),
             ),
         },
     ],
