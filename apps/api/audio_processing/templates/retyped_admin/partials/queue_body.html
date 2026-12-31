@@ -12,7 +12,7 @@
       <tr>
         <th>Episode</th>
         <th>Status</th>
-        <th>{% if tab == "queued" %}Queued{% elif tab == "done" %}Finished{% else %}Started{% endif %}</th>
+        <th>{% if tab == "queued" %}Queued{% elif tab == "done" %}Finished{% elif tab == "failed" %}Last attempt{% else %}Started{% endif %}</th>
         {% if tab == "failed" or tab == "done" %}<th>Error / warnings</th>{% endif %}
         <th></th>
       </tr>
@@ -28,6 +28,7 @@
         <td class="rt-nowrap rt-muted">
           {% if tab == "queued" %}{{ episode.processing_queued_at|timesince }} ago
           {% elif tab == "done" %}{{ episode.processing_completed_at|timesince }} ago
+          {% elif tab == "failed" %}{% if episode.activity_at %}{{ episode.activity_at|timesince }} ago{% endif %}
           {% elif episode.processing_started_at %}{{ episode.processing_started_at|timesince }} ago{% endif %}
         </td>
         {% if tab == "failed" or tab == "done" %}<td class="rt-error">{{ episode.error|default:""|truncatechars:240 }}</td>{% endif %}

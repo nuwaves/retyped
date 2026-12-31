@@ -94,7 +94,7 @@
           <tr>
             <td>
               <a href="{% url 'admin:audio_processing_episode_change' episode.pk %}">{{ episode.title|truncatechars:50 }}</a>
-              <div class="rt-muted">{{ episode.podcast.name|truncatechars:40 }} · {{ episode.updated_at|timesince }} ago</div>
+              <div class="rt-muted">{{ episode.podcast.name|truncatechars:40 }} · {% if episode.processing_status == "done" %}Finished{% else %}Last attempt{% endif %} {{ episode.activity_at|timesince }} ago</div>
             </td>
             <td class="rt-nowrap">{% status_badge episode %}</td>
           </tr>
