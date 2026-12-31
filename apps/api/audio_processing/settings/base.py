@@ -310,6 +310,12 @@ CONSTANCE_CONFIG = {
         False,
         "Include paused (inactive) podcasts in the backlog.",
     ),
+    "SPEAKER_DIARIZATION_ENABLED": (
+        False,
+        "Ask the worker to label speakers on newly queued episodes (needs a "
+        "diarizer on the worker). Labelled transcripts only need their speakers "
+        "named, not a full LLM rewrite.",
+    ),
     "LLM_SERVICE_TIER": (
         "flex",
         "DeepInfra service tier for the LLM steps. Flex is 0.8x the price but "

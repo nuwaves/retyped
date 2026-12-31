@@ -24,6 +24,8 @@ CPUSchedulingPolicy=batch
 CPUWeight=20
 IOSchedulingClass=idle
 MemoryMax=12G
+# A diarizer killed for memory must not stop the worker.
+OOMPolicy=continue
 
 NoNewPrivileges=yes
 ProtectSystem=strict

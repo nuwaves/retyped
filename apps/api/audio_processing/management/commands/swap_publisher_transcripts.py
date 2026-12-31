@@ -25,6 +25,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from audio_processing.models import Episode, Podcast
+from audio_processing.speaker_names import DIARIZED_SOURCE
 from audio_processing.transcript_manager import (
     apply_publisher_transcript,
     best_publisher_transcript,
@@ -57,7 +58,7 @@ class Command(BaseCommand):
             if changed:
                 self.stdout.write(f"{podcast.slug}: {changed} episode(s) got links")
 
-        sources = Q(transcript_source="")
+        sources = Q(transcript_source__in=["", DIARIZED_SOURCE])
         if options["reparse"]:
             sources |= Q(transcript_source__startswith="publisher:")
         episodes = (

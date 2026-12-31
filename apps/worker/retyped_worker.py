@@ -71,6 +71,15 @@ BREAKER_MAX_SECONDS = 60 * 60
 MAX_SAVED = 20
 MAX_SAVED_BYTES = 2_000_000
 MAX_SAVED_AGE = 7 * 24 * 60 * 60
+# Speaker diarization, when configured. Memory grows with the length of the
+# audio (about 1.7 GB for 97 minutes), so long episodes are left unlabelled.
+DIARIZE_TIMEOUT = 60 * 60
+DIARIZE_MAX_SECONDS = 3 * 60 * 60
+MAX_DIARIZER_OUTPUT = 5_000_000
+# The same limit as the server's.
+MAX_SPEAKERS = 20
+# Shorter turns are interjections; they stay with the speaker around them.
+MIN_TURN_SECONDS = 1.5
 
 
 class DownloadError(Exception):
@@ -321,7 +330,7 @@ def _read(response):
 
 
 @contextlib.contextmanager
-def decoded(path, cancel=None):
+def decoded(path, cancel=None, to=None, seconds=MAX_DURATION + 1):
     """A stream of 16 kHz mono float32 samples of the audio file."""
     process = subprocess.Popen(
         [
@@ -341,10 +350,12 @@ def decoded(path, cancel=None):
             "-ar",
             str(RATE),
             "-t",
-            str(MAX_DURATION + 1),
-            "-f",
-            "f32le",
-            "pipe:1",
+            str(seconds),
+            *(
+                ["-f", "wav", "-c:a", "pcm_s16le", to]
+                if to
+                else ["-f", "f32le", "pipe:1"]
+            ),
         ],
         stdout=subprocess.PIPE,
         # A hostile file can make it print without end.
@@ -400,15 +411,22 @@ def _quietest(samples, low, high):
     return cut
 
 
-def chunks(stream, min_seconds=CHUNK_MIN_SECONDS, max_seconds=CHUNK_MAX_SECONDS):
+def chunks(
+    stream, min_seconds=CHUNK_MIN_SECONDS, max_seconds=CHUNK_MAX_SECONDS, turns=None
+):
     """
     Yield (start, end, samples) pieces of at most max_seconds, cut where it is
     quiet. Holds only one piece in memory.
+
+    With turns, [(start_seconds, speaker), ...] from speaker_turns, a piece
+    never spans two turns and each yield ends with its speaker.
     """
     low, high = int(min_seconds * RATE), int(max_seconds * RATE)
     held = array.array("f")
     offset = 0
     finished = False
+    speaker = turns[0][1] if turns else None
+    ahead = deque((int(start * RATE), who) for start, who in (turns or [])[1:])
     while True:
         while not finished and len(held) <= high:
             data = stream.read((high + 1 - len(held)) * 4)
@@ -417,12 +435,172 @@ def chunks(stream, min_seconds=CHUNK_MIN_SECONDS, max_seconds=CHUNK_MAX_SECONDS)
             held.frombytes(data[: len(data) - len(data) % 4])
         if not held:
             return
-        cut = len(held) if len(held) <= high else _quietest(held, low, high)
-        yield offset / RATE, (offset + cut) / RATE, held[:cut]
+        while ahead and ahead[0][0] <= offset:
+            speaker = ahead.popleft()[1]
+        left = ahead[0][0] - offset if ahead else None
+        if left is not None and left <= min(len(held), high):
+            cut = left
+        elif len(held) <= high:
+            cut = len(held)
+        else:
+            # Don't leave a sliver between a cap and the next turn.
+            limit = high if left is None else min(high, left - low)
+            cut = _quietest(held, low, limit)
+        piece = (offset / RATE, (offset + cut) / RATE, held[:cut])
+        yield piece if turns is None else (*piece, speaker)
         offset += cut
         held = held[cut:]
         if offset > MAX_DURATION * RATE:
             raise AudioError("audio is too long")
+
+
+# Who is speaking
+
+
+def parse_diarization(output):
+    """The diarizer's JSON as checked segments. ValueError if it isn't."""
+    try:
+        data = json.loads(output)
+    except RecursionError:
+        raise ValueError("diarizer output is nested too deep") from None
+    segments = data.get("segments") if isinstance(data, dict) else None
+    if not isinstance(segments, list) or not segments:
+        raise ValueError("diarizer found no segments")
+    for item in segments:
+        if not isinstance(item, dict):
+            raise ValueError("bad diarizer segment")
+        start, end, speaker = (item.get(k) for k in ("start", "end", "speaker"))
+        # The comparisons also reject NaN and infinity.
+        if (
+            type(start) not in (int, float)
+            or type(end) not in (int, float)
+            or type(speaker) is not int
+            or not 0 <= start <= end <= MAX_DURATION + 1
+            or not 1 <= speaker <= MAX_SPEAKERS
+        ):
+            raise ValueError("bad diarizer segment")
+    return segments
+
+
+def speaker_turns(segments):
+    """
+    Turn a diarizer's segments, which overlap and leave gaps, into
+    [(start_seconds, speaker), ...]. Each turn lasts until the next one, the
+    first starts at 0 and the last runs to the end, so no audio is left out.
+    """
+    turns, end = [], 0.0
+    for item in sorted(segments, key=lambda s: (s["start"], -s["end"])):
+        if not turns:
+            turns.append((0.0, item["speaker"]))
+            end = item["end"]
+        elif item["speaker"] == turns[-1][1]:
+            end = max(end, item["end"])
+        # Someone speaking entirely over another's turn doesn't take it.
+        elif item["end"] > end:
+            turns.append(((item["start"] + end) / 2, item["speaker"]))
+            end = item["end"]
+    merged = []
+    for number, (start, speaker) in enumerate(turns):
+        stop = turns[number + 1][0] if number + 1 < len(turns) else end
+        if merged and (stop - start < MIN_TURN_SECONDS or merged[-1][1] == speaker):
+            continue
+        merged.append((start, speaker))
+    if len(merged) > 1 and merged[1][0] < MIN_TURN_SECONDS:
+        merged = [(0.0, merged[1][1]), *merged[2:]]
+    return merged
+
+
+class Diarizer:
+    """NeMo-Speech.cpp's offline diarizer, run as a separate command."""
+
+    def __init__(
+        self, command, model, timeout=DIARIZE_TIMEOUT, max_seconds=DIARIZE_MAX_SECONDS
+    ):
+        self.command = command
+        self.model = model
+        self.timeout = timeout
+        self.max_seconds = max_seconds
+
+    def turns(self, path, cancel):
+        """
+        Speaker turns for the audio at path, or None if they can't be had:
+        the transcript matters more than its labels.
+        """
+        wav = f"{path}.diarize.wav"
+        output = f"{path}.diarize.json"
+        try:
+            with decoded(path, cancel, to=wav, seconds=self.max_seconds + 1):
+                pass
+            # 16-bit mono behind a header of well under a second.
+            if os.path.getsize(wav) > (self.max_seconds + 0.5) * RATE * 2:
+                raise ValueError("audio is too long to diarize")
+            self._run(wav, output, cancel)
+            with open(output, "rb") as f:
+                return speaker_turns(parse_diarization(f.read(MAX_DIARIZER_OUTPUT)))
+        except Cancelled:
+            raise
+        except Exception as e:
+            log.warning(
+                "Diarization failed, transcribing without speakers: %s: %s",
+                type(e).__name__,
+                e,
+            )
+            return None
+        finally:
+            for name in (wav, output):
+                with contextlib.suppress(OSError):
+                    os.remove(name)
+
+    def _run(self, wav, output, cancel):
+        command = [self.command, "diarize", wav, "--model", self.model]
+        command += ["--offline", "--format", "json"]
+        with open(output, "wb") as out:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                # If memory runs out, lose this process rather than the worker.
+                with (
+                    contextlib.suppress(OSError),
+                    open(f"/proc/{process.pid}/oom_score_adj", "w") as f,
+                ):
+                    f.write("1000")
+                deadline = time.monotonic() + self.timeout
+                while process.poll() is None:
+                    if cancel.wait(0.2):
+                        raise Cancelled()
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("the diarizer took too long")
+                    if os.path.getsize(output) > MAX_DIARIZER_OUTPUT:
+                        raise ValueError("the diarizer printed too much")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+        if process.returncode:
+            raise ValueError(f"the diarizer exited with {process.returncode}")
+
+
+def configured_diarizer(env):
+    """The diarizer the environment names, or None."""
+    command = env.get("RETYPED_WORKER_DIARIZER")
+    model = env.get("RETYPED_WORKER_DIARIZER_MODEL")
+    if not command or not model:
+        return None
+    limits = {}
+    for option, name in (
+        ("timeout", "RETYPED_WORKER_DIARIZE_TIMEOUT"),
+        ("max_seconds", "RETYPED_WORKER_DIARIZE_MAX_SECONDS"),
+    ):
+        try:
+            if env.get(name):
+                limits[option] = int(env[name])
+        except ValueError:
+            log.warning("Ignoring %s: not a whole number", name)
+    return Diarizer(command, model, **limits)
 
 
 # The model, one copy per process
@@ -450,12 +628,16 @@ def _transcribe_chunk(samples):
 class Engine:
     """Transcribe with several single-threaded processes."""
 
-    def __init__(self, lib, model_path, processes):
+    def __init__(self, lib, model_path, processes, diarizer=None):
         self.args = (lib, model_path)
+        self.diarizer = diarizer
         self.processes = processes
         self.pool = None
 
-    def transcribe(self, path, cancel):
+    def transcribe(self, path, cancel, diarize=False):
+        turns = None
+        if diarize and self.diarizer is not None:
+            turns = self.diarizer.turns(path, cancel)
         if self.pool is None:
             self.pool = futures.ProcessPoolExecutor(
                 self.processes,
@@ -466,11 +648,11 @@ class Engine:
         segments, waiting = [], deque()
         try:
             with decoded(path, cancel) as stream:
-                for start, end, samples in chunks(stream):
+                for start, end, samples, *speaker in chunks(stream, turns=turns):
                     if cancel.is_set():
                         raise Cancelled()
                     future = self.pool.submit(_transcribe_chunk, samples)
-                    waiting.append((start, end, future))
+                    waiting.append((start, end, future, speaker))
                     # Don't decode far ahead of the model.
                     while len(waiting) >= 2 * self.processes:
                         self._collect(waiting.popleft(), segments, cancel)
@@ -480,13 +662,13 @@ class Engine:
             self.close(kill=True)
             raise ModelError("the model process crashed or hung") from None
         except BaseException:
-            for _, _, future in waiting:
+            for _, _, future, _ in waiting:
                 future.cancel()
             raise
         return segments
 
     def _collect(self, item, segments, cancel):
-        start, end, future = item
+        start, end, future, speaker = item
         deadline = time.monotonic() + CHUNK_TIMEOUT
         while True:
             if cancel.is_set():
@@ -498,9 +680,10 @@ class Engine:
                 if time.monotonic() > deadline:
                     raise
         if text:
-            segments.append(
-                {"start": round(start, 2), "end": round(end, 2), "text": text}
-            )
+            segment = {"start": round(start, 2), "end": round(end, 2), "text": text}
+            if speaker:
+                segment["speaker"] = speaker[0]
+            segments.append(segment)
 
     def close(self, kill=False):
         pool, self.pool = self.pool, None
@@ -802,7 +985,10 @@ def run_job(
                 with tempfile.TemporaryDirectory(prefix="job-", dir=cache) as directory:
                     path = os.path.join(directory, "audio")
                     download(job["audio_url"], path, MAX_BYTES, cancel=cancel)
-                    segments = transcribe(path, cancel)
+                    # The server asks for speaker labels job by job.
+                    asked = job.get("diarize") is True
+                    options = {"diarize": True} if asked else {}
+                    segments = transcribe(path, cancel, **options)
                 if not segments:
                     raise NoSpeech("no speech found")
                 health.succeeded()
@@ -992,14 +1178,20 @@ def main():
     if not os.path.isdir(lib) or not os.path.isfile(model):
         raise SystemExit(f"Run fetch_deps.py first: no lib/ or model.gguf in {home}.")
     processes = int(os.environ.get("RETYPED_WORKER_PROCESSES") or 4)
-    engine = Engine(lib, model, processes)
+    engine = Engine(lib, model, processes, configured_diarizer(os.environ))
 
     if args.self_test:
         started = time.monotonic()
-        segments = engine.transcribe(os.path.abspath(args.self_test), threading.Event())
+        # A copy, so the diarizer's temporary files don't go next to the original.
+        with tempfile.TemporaryDirectory() as directory:
+            path = shutil.copy(args.self_test, os.path.join(directory, "audio"))
+            segments = engine.transcribe(path, threading.Event(), diarize=True)
         engine.close()
         for segment in segments:
-            print(f"{segment['start']:8.2f} {segment['end']:8.2f} {segment['text']}")
+            who = f"[{segment['speaker']}] " if "speaker" in segment else ""
+            print(
+                f"{segment['start']:8.2f} {segment['end']:8.2f} {who}{segment['text']}"
+            )
         print(f"{len(segments)} segments in {time.monotonic() - started:.1f} s")
         return
 

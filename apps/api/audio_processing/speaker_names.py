@@ -1,7 +1,7 @@
 """
 Name the speakers in a transcript that already marks who is talking.
 
-Publisher transcripts (see transcript_manager) arrive with turns labelled
+Diarized worker transcripts and publisher transcripts (see transcript_manager) arrive with turns labelled
 "Speaker 1:", "Speaker 2:" and so on. Rewriting the whole transcript with an
 LLM to add names is slow, costly and lets the model move lines between
 speakers. Instead the LLM sees a few lines from each speaker plus the show
@@ -12,6 +12,7 @@ replaced in code. Who said what stays exactly as the publisher marked it.
 import json
 import logging
 import re
+from itertools import groupby
 
 from constance import config
 
@@ -22,6 +23,8 @@ logger = logging.getLogger(__name__)
 # "Speaker 3: ..." or "John Coogan: ..." opening a paragraph.
 TURN = re.compile(r"^([^:\n]{1,60}):\s", re.MULTILINE)
 GENERIC_LABEL = re.compile(r"^(Speaker \d+|Unknown)$")
+# Our own speech-to-text, cut at speaker turns by the worker's diarizer.
+DIARIZED_SOURCE = "worker:diarized"
 
 # Opening of the episode, where hosts usually introduce themselves and guests.
 INTRO_CHARS = 6000
@@ -42,13 +45,26 @@ def turns(transcript):
     return result
 
 
+def diarized_transcript(segments):
+    """
+    "Speaker N: text" paragraphs from labelled segments, one per turn.
+    Whitespace inside the text is collapsed so it can't start a paragraph.
+    """
+    paragraphs = []
+    for speaker, run in groupby(segments, key=lambda s: s["speaker"]):
+        words = " ".join(word for s in run for word in s["text"].split())
+        paragraphs.append(f"Speaker {speaker}: {words}")
+    return "\n\n".join(paragraphs)
+
+
 def has_speaker_turns(episode):
     """
-    Is this a publisher transcript where every paragraph names its speaker?
-    Speech-to-text transcripts are one block of text and still need the
-    full rewrite.
+    Is this a publisher or diarized transcript where every paragraph names its
+    speaker? Other speech-to-text transcripts are one block of text and still
+    need the full rewrite.
     """
-    if not (episode.transcript_source or "").startswith("publisher:"):
+    source = episode.transcript_source or ""
+    if not (source.startswith("publisher:") or source == DIARIZED_SOURCE):
         return False
     parsed = turns(episode.transcript or "")
     return bool(parsed) and len({label for label, _ in parsed}) > 1
