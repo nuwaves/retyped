@@ -274,6 +274,11 @@ CONSTANCE_CONFIG = {
         "Worker mode: the same wait for an episode a user asked for, which then "
         "goes to Groq's realtime API. 0 waits without limit.",
     ),
+    "WORKER_FALLBACK_LEASE_GRACE_HOURS": (
+        2,
+        "Worker mode: hours past the fallback time that a transcription the "
+        "worker is still renewing may run before the episode goes to Groq.",
+    ),
     "WORKER_MAX_ATTEMPTS": (
         3,
         "Worker mode: attempts before an episode goes to Groq (new) or is "

@@ -34,6 +34,8 @@ logger = logging.getLogger(__name__)
 Status = Episode.ProcessingStatus
 
 LEASE_SECONDS = 30 * 60
+# The worker fetches right after claiming, so its link needn't last long.
+AUDIO_URL_SECONDS = 2 * 60 * 60
 RETRY_BACKOFF = timedelta(minutes=10)
 # Younger episodes are left to process_recent_episodes_without_transcript,
 # which queues them as new ones.
@@ -194,9 +196,9 @@ def _lease(episode_id, base, kind, worker, publishes_cache):
         job.eligible_at = job.eligible_at or now
         job.not_before = None
         job.save()
-    audio_url = audio_download_url(episode.s3_audio_url) or episode.clean_url(
-        episode.raw_audio_url
-    )
+    audio_url = audio_download_url(
+        episode.s3_audio_url, AUDIO_URL_SECONDS
+    ) or episode.clean_url(episode.raw_audio_url)
     return {
         "job_id": job.pk,
         "lease_id": job.lease_id,
@@ -242,15 +244,44 @@ def _set_step(episode, step):
     episode.save(update_fields=["processing_step", "updated_at"])
 
 
-def _start_workflow(episode):
-    from audio_processing.tasks.episode_tasks import process_complete_workflow
-
-    _set_step(episode, "")
+def start_workflow(episode):
+    """
+    Queue the workflow once this transaction commits. The step marks it as not
+    yet taken by the broker, so maintain() publishes it again after an outage.
+    """
+    _set_step(episode, Episode.PUBLISH_PENDING_STEP)
     # robust: the transcript is saved by now, so a broker error must not turn
     # the worker's accepted submit into a 500.
-    transaction.on_commit(
-        lambda: process_complete_workflow.delay(episode.pk), robust=True
+    transaction.on_commit(lambda: publish_workflow(episode.pk), robust=True)
+
+
+def _unpublished_episodes():
+    return Episode.objects.filter(
+        processing_status=Status.QUEUED,
+        processing_step=Episode.PUBLISH_PENDING_STEP,
     )
+
+
+def publish_workflow(episode_id):
+    """Send a marked workflow to the broker; the marker stays if that fails."""
+    from audio_processing.tasks.episode_tasks import process_complete_workflow
+
+    with transaction.atomic():
+        # The lock keeps two publishers from both sending it: the second waits,
+        # then no longer finds the marker.
+        episode = (
+            _unpublished_episodes()
+            .select_for_update(of=("self",))
+            .filter(pk=episode_id)
+            .first()
+        )
+        if episode is None:
+            return
+        process_complete_workflow.delay(episode_id)
+        # An update rather than a save: the run may have moved the step on.
+        Episode.objects.filter(
+            pk=episode_id, processing_step=Episode.PUBLISH_PENDING_STEP
+        ).update(processing_step="", updated_at=timezone.now())
 
 
 def _index(episode):
@@ -272,7 +303,9 @@ def submit(job_id, lease_id, segments, model_name):
             return None
         if job.state == Job.STATE_DONE:
             return "duplicate"
-        if job.state != Job.STATE_LEASED:
+        # A lapsed lease still counts while nobody else has the job. FAILED
+        # keeps its lease_id only when maintain() gave up on an expired lease.
+        if job.state not in (Job.STATE_LEASED, Job.STATE_FAILED):
             return None
         pending = _is_pending(episode)
         if episode.transcript:
@@ -280,7 +313,7 @@ def submit(job_id, lease_id, segments, model_name):
             job.clear_lease()
             job.save()
             if pending:
-                _start_workflow(episode)
+                start_workflow(episode)
             return None
         if job.kind == Job.KIND_QUEUED and not pending:
             return None
@@ -308,7 +341,7 @@ def submit(job_id, lease_id, segments, model_name):
         job.llm_deferred = not run_llm
         job.save()
         if job.kind == Job.KIND_QUEUED:
-            _start_workflow(episode)
+            start_workflow(episode)
         elif run_llm:
             episode.processing_status = Status.QUEUED
             episode.processing_queued_at = timezone.now()
@@ -316,7 +349,7 @@ def submit(job_id, lease_id, segments, model_name):
             episode.save(
                 update_fields=["processing_status", "processing_queued_at", "error"]
             )
-            _start_workflow(episode)
+            start_workflow(episode)
         else:
             transaction.on_commit(lambda: _index(episode))
     return "accepted"
@@ -331,7 +364,7 @@ def _fall_back(episode, job):
         return
     logger.warning(f"Episode {episode.pk} goes to Groq instead of the worker")
     if job.user_requested or config.TRANSCRIPTION_MODE == "realtime":
-        _start_workflow(episode)
+        start_workflow(episode)
     else:
         _set_step(episode, Episode.BATCH_PENDING_STEP)
 
@@ -370,6 +403,12 @@ def maintain():
     fallback for episodes the worker hasn't finished in time. With the mode
     switched away from "worker", hand every waiting episode back.
     """
+    for episode_id in list(_unpublished_episodes().values_list("id", flat=True)):
+        try:
+            publish_workflow(episode_id)
+        except Exception:
+            logger.exception(f"Could not queue episode {episode_id}; will retry")
+
     if not worker_mode():
         for episode_id in list(
             Episode.objects.filter(
@@ -396,7 +435,7 @@ def maintain():
         state=Job.STATE_LEASED,
         lease_expires_at__lte=timezone.now(),
         attempts__gte=config.WORKER_MAX_ATTEMPTS,
-    ).update(state=Job.STATE_FAILED, lease_id="", updated_at=timezone.now())
+    ).update(state=Job.STATE_FAILED, updated_at=timezone.now())
 
     if config.WORKER_BACKLOG_ENABLED:
         unchecked = _backlog_episodes().filter(UNCHECKED_LINKS)
@@ -409,11 +448,18 @@ def maintain():
 
 
 def _check_publisher(episode):
-    """Use the publisher's transcript if it is usable. Returns True if it was."""
-    transcript = best_publisher_transcript(episode)
-    if transcript:
-        apply_publisher_transcript(episode, transcript)
-        return True
+    """
+    Use the publisher's transcript if it is usable. Returns True if the episode
+    now has a transcript. An error counts as checked, so one bad episode can't
+    hold up the others or its own transcription.
+    """
+    try:
+        transcript = best_publisher_transcript(episode)
+        if transcript:
+            apply_publisher_transcript(episode, transcript, only_if_missing=True)
+            return True
+    except Exception:
+        logger.exception(f"Publisher transcript check failed for episode {episode.pk}")
     episode.publisher_transcript_checked_at = timezone.now()
     episode.save(update_fields=["publisher_transcript_checked_at"])
     return False
@@ -432,7 +478,7 @@ def _hand_back(episode_id):
         if config.TRANSCRIPTION_MODE == "batch" and not episode.transcript:
             _set_step(episode, Episode.BATCH_PENDING_STEP)
         else:
-            _start_workflow(episode)
+            start_workflow(episode)
 
 
 def _maintain_one(episode, publishes_cache):
@@ -453,7 +499,7 @@ def _maintain_one(episode, publishes_cache):
         if locked is None or not _is_pending(locked):
             return
         if locked.transcript:
-            _start_workflow(locked)
+            start_workflow(locked)
             return
         job = Job.objects.select_for_update().filter(episode=locked).first()
         if job is None:
@@ -471,9 +517,13 @@ def _maintain_one(episode, publishes_cache):
             if job.user_requested
             else config.WORKER_GROQ_FALLBACK_HOURS
         )
-        late = hours > 0 and now - job.eligible_at >= timedelta(hours=hours)
-        exhausted = (
-            job.attempts >= config.WORKER_MAX_ATTEMPTS and not job.has_live_lease(now)
-        )
+        live = job.has_live_lease(now)
+        waited = now - job.eligible_at
+        late = hours > 0 and waited >= timedelta(hours=hours)
+        if late and live:
+            # Let a transcription that is still being renewed finish, up to a cap.
+            grace = config.WORKER_FALLBACK_LEASE_GRACE_HOURS
+            late = waited >= timedelta(hours=hours + grace)
+        exhausted = job.attempts >= config.WORKER_MAX_ATTEMPTS and not live
         if late or exhausted:
             _fall_back(locked, job)

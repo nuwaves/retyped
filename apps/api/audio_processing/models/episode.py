@@ -69,6 +69,8 @@ class Episode(
     BATCH_SUBMITTED_STEP = "batch submitted"
     # Waiting for the outside transcription worker (worker_queue).
     WORKER_PENDING_STEP = "worker pending"
+    # Queued, but the broker hasn't taken the workflow yet (worker_queue).
+    PUBLISH_PENDING_STEP = "publish pending"
 
     processing_status = models.CharField(
         max_length=16,

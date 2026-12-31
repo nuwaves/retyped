@@ -19,7 +19,11 @@ Ensures
 Invariants
 - At most one live lease per episode.
 - A replaced or withdrawn lease never writes; an existing transcript is never
-  overwritten by a worker or by a late Groq result.
+  overwritten by a worker, a late Groq result or a publisher fetched meanwhile.
+- A workflow the broker didn't take stays marked and is published again.
+- A lease still being renewed at the fallback time gets
+  WORKER_FALLBACK_LEASE_GRACE_HOURS more, and no longer.
+- Audio links signed for the worker expire after about two hours.
 - A backlog episode never reaches Groq.
 - Without the token (or with none configured) nothing is read or written, and
   the token opens nothing else.
@@ -37,6 +41,7 @@ from django.db import connections
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
+from audio_processing import worker_queue
 from audio_processing.models import (
     Episode,
     Podcast,
@@ -46,6 +51,17 @@ from audio_processing.models import (
 from audio_processing.tasks.episode_tasks import (
     backfill_topics_for_recent_episodes,
 )
+from audio_processing.transcript_manager import (
+    PublisherTranscript,
+    find_publisher_transcripts,
+)
+from audio_processing.utils.storage import audio_download_url
+
+# shared_task resolves per thread, so threads need the class patched.
+THREAD_DELAY = "celery.app.task.Task.delay"
+FETCH = "audio_processing.worker_queue.best_publisher_transcript"
+HOURLY_FETCH = "audio_processing.transcript_manager.best_publisher_transcript"
+INDEX = "audio_processing.models.Episode.index_to_search"
 
 Status = Episode.ProcessingStatus
 TOKEN = "t" * 40
@@ -57,6 +73,16 @@ SEGMENTS = [
     {"start": 4.256, "end": 9, "text": "Second part."},
 ]
 PENDING = "worker pending"
+UNPUBLISHED = "publish pending"
+LINKS = [{"url": "https://cdn.example/a.vtt", "type": "text/vtt"}]
+PUBLISHER = PublisherTranscript(
+    text="publisher words",
+    format="vtt",
+    url="https://cdn.example/a.vtt",
+    has_speakers=False,
+    end_seconds=None,
+    words=2,
+)
 
 
 def groq_responses():
@@ -384,7 +410,7 @@ class FallbackTest(WorkerTestCase):
         with patch(POST) as post:
             self.run_batches()
         post.assert_not_called()
-        self.age_wait(episode, 7)
+        self.age_wait(episode, 8.5)
         self.assert_sent_to_groq_once(episode, job)
 
     def test_after_the_attempts_run_out(self, delay):
@@ -541,6 +567,274 @@ class PayloadTest(WorkerTestCase):
         self.assertEqual(
             episode.transcript_segments, [{"start": 0, "end": 1, "text": "hi"}]
         )
+
+
+class PublishTest(WorkerTestCase):
+    """The broker being down must not strand an episode."""
+
+    def step(self, episode):
+        episode.refresh_from_db()
+        return episode.processing_status, episode.processing_step
+
+    def assert_retried_once(self, episode):
+        self.assertEqual(self.step(episode), (Status.QUEUED, UNPUBLISHED))
+        with patch(DELAY) as delay:
+            self.run_batches()
+            self.run_batches()
+        delay.assert_called_once_with(episode.id)
+        self.assertEqual(self.step(episode), (Status.QUEUED, ""))
+
+    def test_broker_down_on_submit(self):
+        episode = self.queued("a")
+        job = self.claim()
+        with patch(DELAY, side_effect=ConnectionError("down")):
+            with self.captureOnCommitCallbacks(execute=True):
+                self.assertEqual(self.submit(job).status_code, 200)
+            # Still down at the next run: the marker stays.
+            self.run_batches()
+        self.assert_retried_once(episode)
+
+    def test_broker_down_on_fallback(self):
+        episode = self.queued("a", realtime=True)
+        self.run_batches()
+        self.age_wait(episode, 2)
+        with patch(DELAY, side_effect=ConnectionError("down")):
+            self.run_batches()
+        self.assert_retried_once(episode)
+        self.assertIsNone(self.claim())
+
+    @patch(DELAY)
+    def test_retried_with_the_mode_switched_off(self, delay):
+        episode = self.queued("a")
+        Episode.objects.filter(pk=episode.pk).update(processing_step=UNPUBLISHED)
+        with override_config(TRANSCRIPTION_MODE="batch"):
+            self.run_batches()
+        delay.assert_called_once_with(episode.id)
+
+
+@patch(INDEX)
+@patch(DELAY)
+class PublisherRaceTest(WorkerTestCase):
+    def submit_during_fetch(self, job):
+        def fetch(episode):
+            with self.captureOnCommitCallbacks(execute=True):
+                self.assertEqual(self.submit(job).status_code, 200)
+            return PUBLISHER
+
+        return fetch
+
+    def assert_worker_won(self, episode, delay):
+        episode.refresh_from_db()
+        self.assertEqual(episode.transcript, "Hello there. Second part.")
+        self.assertEqual(episode.transcript_source, "")
+        delay.assert_called_once_with(episode.id)
+
+    def test_upkeep_does_not_overwrite_a_submit(self, delay, index):
+        episode = self.queued("a")
+        job = self.claim()
+        Episode.objects.filter(pk=episode.pk).update(transcript_links=LINKS)
+        with patch(FETCH, self.submit_during_fetch(job)):
+            self.run_batches()
+        self.assert_worker_won(episode, delay)
+
+    def test_hourly_job_does_not_overwrite_a_submit(self, delay, index):
+        episode = self.queued("a")
+        job = self.claim()
+        Episode.objects.filter(pk=episode.pk).update(transcript_links=LINKS)
+        with (
+            patch(HOURLY_FETCH, self.submit_during_fetch(job)),
+            patch.object(Podcast, "refresh_transcript_links", return_value=None),
+        ):
+            result = find_publisher_transcripts()
+        self.assertEqual(result["transcripts_applied"], 0)
+        self.assert_worker_won(episode, delay)
+
+    def test_publisher_resume_survives_a_broker_outage(self, delay, index):
+        episode = self.queued("a", transcript_links=LINKS)
+        delay.side_effect = ConnectionError("down")
+        with patch(FETCH, return_value=PUBLISHER):
+            self.run_batches()
+        episode.refresh_from_db()
+        self.assertEqual(episode.processing_step, UNPUBLISHED)
+
+
+@patch(DELAY)
+class PublisherPoisonTest(WorkerTestCase):
+    def test_one_bad_episode_does_not_stop_the_others(self, delay):
+        bad = self.episode("bad", days_old=3, transcript_links=LINKS)
+        good = self.episode("good", days_old=30, transcript_links=LINKS)
+
+        def fetch(episode):
+            if episode.pk == bad.pk:
+                raise RuntimeError("boom")
+
+        with override_config(WORKER_BACKLOG_ENABLED=True), patch(FETCH, fetch):
+            self.run_batches()
+        for episode in (bad, good):
+            episode.refresh_from_db()
+            self.assertIsNotNone(episode.publisher_transcript_checked_at)
+
+    def test_a_queued_episode_that_raises_still_falls_back(self, delay):
+        episode = self.queued("a", realtime=True, transcript_links=LINKS)
+        with patch(FETCH, side_effect=RuntimeError("boom")):
+            self.run_batches()
+            self.age_wait(episode, 2)
+            with self.captureOnCommitCallbacks(execute=True):
+                self.run_batches()
+        delay.assert_called_once_with(episode.id)
+
+
+@patch(DELAY)
+class LeaseGraceTest(WorkerTestCase):
+    def overdue(self, hours):
+        episode = self.queued("a", realtime=True)
+        job = self.claim()
+        self.age_wait(episode, hours)
+        return episode, job
+
+    def test_a_live_lease_may_finish(self, delay):
+        episode, job = self.overdue(2)
+        self.run_batches()
+        delay.assert_not_called()
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.submit(job).status_code, 200)
+        self.run_batches()
+        delay.assert_called_once_with(episode.id)
+
+    def test_but_only_up_to_the_cap(self, delay):
+        episode, job = self.overdue(3.01)
+        self.run_batches()
+        delay.assert_called_once_with(episode.id)
+        self.assertEqual(
+            self.post(
+                f"jobs/{job['job_id']}/renew", {"lease_id": job["lease_id"]}
+            ).status_code,
+            409,
+        )
+        self.assertEqual(self.submit(job).status_code, 409)
+
+    @override_config(WORKER_FALLBACK_LEASE_GRACE_HOURS=0)
+    def test_cap_is_a_setting(self, delay):
+        episode, _ = self.overdue(1.01)
+        self.run_batches()
+        delay.assert_called_once_with(episode.id)
+
+    def test_a_lapsed_lease_gets_no_grace(self, delay):
+        episode, job = self.overdue(2)
+        self.expire_lease(job)
+        self.run_batches()
+        delay.assert_called_once_with(episode.id)
+
+
+@patch(INDEX)
+@patch(DELAY)
+class LateSubmitTest(WorkerTestCase):
+    """A transcript resubmitted after its lease expired."""
+
+    def test_accepted_while_nobody_else_has_the_job(self, delay, index):
+        self.queued("a")
+        job = self.claim()
+        self.expire_lease(job)
+        self.run_batches()
+        self.assertEqual(self.submit(job).status_code, 200)
+
+    def test_refused_once_claimed_again(self, delay, index):
+        self.queued("a")
+        job = self.claim()
+        self.expire_lease(job)
+        self.assertIsNotNone(self.claim())
+        self.assertEqual(self.submit(job).status_code, 409)
+
+    def test_refused_once_a_transcript_exists(self, delay, index):
+        episode = self.queued("a")
+        job = self.claim()
+        self.expire_lease(job)
+        Episode.objects.filter(pk=episode.pk).update(transcript="theirs")
+        self.assertEqual(self.submit(job).status_code, 409)
+
+    @override_config(WORKER_BACKLOG_ENABLED=True, WORKER_MAX_ATTEMPTS=1)
+    def test_accepted_after_a_backlog_job_was_given_up_on_expiry(self, delay, index):
+        episode = self.episode("old", days_old=30)
+        job = self.claim()
+        self.expire_lease(job)
+        self.run_batches()
+        self.assertEqual(
+            TranscriptionJob.objects.get().state, TranscriptionJob.STATE_FAILED
+        )
+        self.assertEqual(self.submit(job).status_code, 200)
+        episode.refresh_from_db()
+        self.assertTrue(episode.transcript)
+
+
+@patch(DELAY)
+class AudioLinkTest(WorkerTestCase):
+    @override_settings(
+        AUDIO_CDN_URL="https://cdn.ours.example",
+        AWS_S3_BUCKET="bucket",
+        AWS_ACCESS_KEY_ID="key",
+        AWS_SECRET_ACCESS_KEY="secret",
+    )
+    def test_worker_links_are_short_lived(self, delay):
+        url = "https://cdn.ours.example/a.mp3"
+        self.queued("a", s3_audio_url=url)
+        self.assertIn("X-Amz-Expires=7200", self.claim()["audio_url"])
+        self.assertIn("X-Amz-Expires=604800", audio_download_url(url))
+
+
+class ConcurrentUpkeepTest(Helpers, TransactionTestCase):
+    """Real threads against real row locks."""
+
+    def setUp(self):
+        self.podcast = self.make_podcast()
+
+    def together(self, *calls):
+        barrier = threading.Barrier(len(calls))
+        errors = []
+
+        def run(call):
+            try:
+                barrier.wait()
+                call()
+            except Exception as e:
+                errors.append(e)
+            finally:
+                connections.close_all()
+
+        threads = [threading.Thread(target=run, args=(c,)) for c in calls]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.assertEqual(errors, [])
+
+    @override_config(TRANSCRIPTION_MODE="worker")
+    @patch(INDEX)
+    def test_submit_against_the_cap_starts_one_workflow(self, index):
+        for i in range(15):
+            with patch(THREAD_DELAY) as delay:
+                episode = self.queued(f"r{i}", realtime=True)
+                job = worker_queue.claim("w")
+                self.age_wait(episode, 4)
+                self.together(
+                    lambda job=job: worker_queue.submit(
+                        job["job_id"], job["lease_id"], SEGMENTS, "nano"
+                    ),
+                    worker_queue.maintain,
+                    worker_queue.maintain,
+                )
+            delay.assert_called_once_with(episode.id)
+
+    @override_config(TRANSCRIPTION_MODE="worker")
+    def test_two_upkeep_runs_publish_once(self):
+        for i in range(10):
+            episode = self.episode(
+                f"p{i}",
+                processing_status=Status.QUEUED,
+                processing_step=UNPUBLISHED,
+            )
+            with patch(THREAD_DELAY) as delay:
+                self.together(worker_queue.maintain, worker_queue.maintain)
+            delay.assert_called_once_with(episode.id)
 
 
 @override_settings(WORKER_API_TOKEN=TOKEN)
