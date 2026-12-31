@@ -72,7 +72,11 @@ export const authOptions: NextAuthOptions = {
             return token;
         },
         session({ session, token }: { session: Session; token: JWT }) {
-            session.backendToken = token.backendToken;
+            // The browser only needs the access token. The refresh token stays
+            // in the encrypted, httpOnly session cookie.
+            const backendToken = token.backendToken && { ...token.backendToken };
+            delete backendToken?.refresh_token;
+            session.backendToken = backendToken;
             return session
         },
     }
