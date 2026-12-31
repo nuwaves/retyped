@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { DJANGO_BACKEND } from '@/app/_config/env';
+import { backendApiUrl } from '@/app/_lib/backendUrl';
 
 if (!DJANGO_BACKEND) {
   throw new Error('DJANGO_BACKEND environment variable is not configured');
@@ -38,13 +39,12 @@ async function proxyRequest(
   context: { params: Promise<{ path: string[] }> }
 ) {
   const { path } = await context.params;
-  const pathString = path.join('/');
   const needsTrailingSlash = request.headers.get('X-Trailing-Slash') === 'true';
 
-  const url = new URL(
-    `api/v1/${pathString}${needsTrailingSlash ? '/' : ''}`,
-    DJANGO_BACKEND
-  );
+  const url = backendApiUrl(DJANGO_BACKEND, path, needsTrailingSlash);
+  if (!url) {
+    return NextResponse.json({ error: 'Not found' }, { status: 404 });
+  }
   url.search = request.nextUrl.searchParams.toString();
 
   if (isDevelopment) {
@@ -85,9 +85,14 @@ async function proxyRequest(
       );
     }
 
+    // The API authenticates with the Authorization header, so backend cookies
+    // are not passed on to the browser.
+    const headers = new Headers(response.headers);
+    headers.delete('set-cookie');
+
     return new Response(response.body, {
       status: response.status,
-      headers: response.headers,
+      headers,
     });
   } catch (error) {
     console.error('Proxy error:', error);
