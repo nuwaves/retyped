@@ -109,6 +109,10 @@ class Unreachable(Exception):
     """Retyped can't be reached right now."""
 
 
+class ServerError(Unreachable):
+    """Retyped, or the proxy in front of it, answered with a 5xx."""
+
+
 class ApiError(Exception):
     def __init__(self, status):
         super().__init__(f"Retyped answered {status}")
@@ -540,7 +544,9 @@ class Api:
                 text = response.read(1 << 20)
                 return response.status, json.loads(text) if text else None
         except urllib.error.HTTPError as e:
-            if e.code >= 500 or e.code == 429:
+            if e.code >= 500:
+                raise ServerError(f"Retyped answered {e.code}") from None
+            if e.code == 429:
                 raise Unreachable(f"Retyped answered {e.code}") from None
             return e.code, None
         except (OSError, ValueError, http.client.HTTPException) as e:
@@ -588,6 +594,28 @@ def _report(api, job, error, release):
         api.fail(job, error, release)
     except (Unreachable, ApiError) as e:
         log.warning("Could not report to Retyped (the lease will expire): %s", e)
+
+
+def _report_network_failure(api, job, error, stop):
+    """
+    A download failed on the network, and the report shows whose. If Retyped
+    gets it, our network works: the audio host's fault, using an attempt. If
+    Retyped can't be reached either, release the job (no attempt) instead, and
+    keep trying until that gets through, claiming nothing meanwhile.
+    """
+    release, delay = False, POLL_SECONDS
+    while True:
+        try:
+            api.fail(job, error, release)
+        except (ServerError, ApiError) as e:
+            log.warning("Could not report to Retyped (the lease will expire): %s", e)
+        except Unreachable as e:
+            release = True
+            log.warning("Retyped unreachable too (%s); retrying in %ds", e, delay)
+            if not stop.wait(delay):
+                delay = min(delay * 2, 900)
+                continue
+        return "released" if release else "failed"
 
 
 class Outbox:
@@ -676,18 +704,19 @@ class Health:
     def judge(self, job, error):
         """
         True to release the job without using an attempt (the fault is, or may
-        be, ours); False to report it as the episode's failure.
+        be, ours); False to report it as the episode's failure. A NetworkError
+        is always False here: _report_network_failure decides on evidence.
         """
         if isinstance(error, WorkerFault):
             self.tripped = True
             return True
         if isinstance(error, NetworkError):
-            # One host failing is its problem; several in a row may be ours.
+            # Several hosts in a row may be a fault of ours that Retyped can't
+            # show (DNS, routing): slow down, so it uses up attempts slowly.
             self.hosts.add(urlsplit(job.get("audio_url", "")).hostname)
-            if len(self.hosts) < BREAKER_FAILURES:
-                return False
-            self.tripped = True
-            return True
+            if len(self.hosts) >= BREAKER_FAILURES:
+                self.tripped = True
+            return False
         # Anything else means the download itself got through.
         self.hosts.clear()
         if isinstance(error, DownloadError) or self.self_test is None:
@@ -787,6 +816,8 @@ def run_job(
             error = re.sub(r"https?://\S+", "<url>", f"{type(e).__name__}: {e}")
             log.error("Episode %s failed: %s", job.get("episode_id"), error)
             release = health.judge(job, e)
+            if isinstance(e, NetworkError):
+                return _report_network_failure(api, job, error[:1000], stop)
             _report(api, job, error[:1000], release)
             return "released" if release else "failed"
         # Saved before the first try, so a crash or power cut can't lose it.
@@ -801,11 +832,14 @@ def run_job(
 def _deliver(api, job, segments, outbox):
     """
     One try at submitting. Returns "submitted", "lost" or "failed" (final),
-    "kept" (refused for now) or None (unreachable).
+    "kept" (refused for now), "error" (a 5xx) or None (unreachable).
     """
     try:
         accepted = api.submit(job, segments, MODEL_NAME)
         outcome = "submitted" if accepted else "lost"
+    except ServerError as e:
+        log.warning("Could not submit: %s", e)
+        return "error"
     except Unreachable as e:
         log.warning("Could not submit: %s", e)
         return None
@@ -828,7 +862,7 @@ def _send(api, job, segments, stop, outbox=None):
         outcome = _deliver(api, job, segments, outbox)
         if outcome == "kept":
             return "saved"
-        if outcome:
+        if outcome and outcome != "error":
             return outcome
         if stopping:
             break

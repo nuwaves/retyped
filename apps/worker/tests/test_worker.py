@@ -36,6 +36,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import wave
 from pathlib import Path
 from unittest import mock
@@ -517,6 +518,38 @@ class Queue:
         return True
 
 
+class Attempts(Queue):
+    """Counts attempts as Retyped does, and can be cut off."""
+
+    def __init__(self, stop, dead, good):
+        super().__init__(stop, jobs=dead + good)
+        for job in self.waiting[:dead]:
+            job["audio_url"] = f"https://dead{job['job_id']}.example/a.mp3"
+        self.attempts, self.failed, self.released = {}, [], []
+        self.outage = self.claims_during_outage = 0
+
+    def claim(self):
+        self.claims_during_outage += bool(self.outage)
+        if not self.waiting:
+            self.stop.set()
+            return None
+        return dict(self.waiting[0])
+
+    def fail(self, job, error, release):
+        if self.outage:
+            self.outage -= 1
+            raise w.Unreachable("URLError")
+        episode = job["episode_id"]
+        if release:
+            self.released.append(episode)
+            return True
+        self.attempts[episode] = self.attempts.get(episode, 0) + 1
+        if self.attempts[episode] == 3:
+            self.failed.append(episode)
+            self.waiting.pop(0)
+        return True
+
+
 class Pauses(threading.Event):
     """A stop event that records waits instead of sleeping."""
 
@@ -640,15 +673,50 @@ class BreakerTest(unittest.TestCase):
         def offline(url, path, max_bytes, cancel=None):
             raise w.NetworkError("download failed: OSError")
 
-        for hosts, claims, released in ((50, 3, 1), (1, 50, 0)):
+        # Retyped takes the reports, so our network works: every failure uses an
+        # attempt. Several hosts in a row still slow the claiming down.
+        for hosts, paused in ((50, True), (1, False)):
             with self.subTest(hosts=hosts):
-                stop = Pauses(limit=3 if hosts > 1 else 100)
+                stop = Pauses(limit=20)
                 api = Queue(stop, hosts=hosts)
-                if hosts == 1:
-                    stop.wait = lambda timeout=None, stop=stop: stop.is_set()
                 self.work(api, Model(lambda *_: GOOD), stop, offline)
-                self.assertEqual(sum(r for _, r in api.reports), released)
-                self.assertEqual(len(api.reports), claims)
+                self.assertFalse(any(released for _, released in api.reports))
+                self.assertEqual(w.BREAKER_SECONDS in stop.waits, paused)
+
+    def test_dead_hosts_ahead_of_good_episodes_do_not_block_them(self):
+        def dead_first(url, path, max_bytes, cancel=None):
+            if "dead" in url:
+                raise w.NetworkError("could not resolve the audio host")
+            fake_download(url, path, max_bytes)
+
+        stop = Pauses(limit=200)
+        api = Attempts(stop, dead=3, good=10)
+        self.work(api, Model(lambda *_: GOOD), stop, dead_first)
+        self.assertEqual(api.submitted, list(range(4, 14)))
+        self.assertEqual(api.failed, [1, 2, 3])
+        self.assertEqual(api.attempts, {1: 3, 2: 3, 3: 3})
+
+    def test_a_total_outage_uses_no_attempts(self):
+        stop = Pauses(limit=200)
+        api = Attempts(stop, dead=0, good=5)
+        cut = []
+
+        def offline(url, path, max_bytes, cancel=None):
+            # The network goes just after a claim and stays away for a long while.
+            if not cut:
+                cut.append(True)
+                api.outage = 30
+            if api.outage:
+                raise w.NetworkError("download failed: OSError")
+            fake_download(url, path, max_bytes)
+
+        self.work(api, Model(lambda *_: GOOD), stop, offline)
+        self.assertEqual(api.attempts, {})
+        self.assertEqual(api.failed, [])
+        self.assertEqual(api.released, [1])
+        self.assertEqual(api.claims_during_outage, 0)
+        self.assertEqual(api.submitted, [1, 2, 3, 4, 5])
+        self.assertLessEqual(max(stop.waits), 900)
 
     def test_a_disk_that_cannot_be_written_is_not_the_audios_fault(self):
         response = FakeResponse(body=b"audio")
@@ -696,6 +764,34 @@ class OutboxTest(unittest.TestCase):
         self.assertEqual(self.run_job(api, stop), "saved")
         self.assertEqual(api.failures, [])
         self.assertEqual(len(self.outbox.items()), 1)
+
+    def test_a_server_error_on_one_does_not_hold_back_the_rest(self):
+        api, sent = w.Api("https://retyped.example", "t" * 40, "mt1"), []
+
+        def answer(request, timeout):
+            url = request.full_url
+            sent.append(url.split("/")[-2])
+            if "/jobs/1/" in url:
+                raise urllib.error.HTTPError(url, 500, "boom", {}, None)
+            response = mock.MagicMock(status=200)
+            response.__enter__.return_value = response
+            response.read.return_value = b""
+            return response
+
+        api.opener = mock.Mock(open=answer)
+        for n in (1, 2, 3):
+            self.outbox.save(dict(self.JOB, job_id=n), GOOD)
+        w.flush(api, self.outbox)
+        self.assertEqual(sent, ["1", "2", "3"])
+        self.assertEqual([i["job"]["job_id"] for i in self.outbox.items()], [1])
+
+    def test_nothing_more_is_sent_once_retyped_cannot_be_reached(self):
+        api = FakeApi(submit=w.Unreachable("down"))
+        for n in (1, 2):
+            self.outbox.save(dict(self.JOB, job_id=n), GOOD)
+        w.flush(api, self.outbox)
+        self.assertEqual(len(api.submitted), 1)
+        self.assertEqual(len(self.outbox.items()), 2)
 
     def test_verdicts(self):
         for answer, kept, failures in (

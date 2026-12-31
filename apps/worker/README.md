@@ -56,20 +56,25 @@ grep nameserver /etc/resolv.conf
 
 If `resolv.conf` names another loopback or private address (a router, dnsmasq,
 Tailscale's 100.100.100.100), add it to `IPAddressAllow=` with
-`sudo systemctl edit retyped-worker`. Without that no audio host resolves, and
-the worker stops claiming after a few episodes. The same applies if the API URL
-is on a private network.
+`sudo systemctl edit retyped-worker`. Without that nothing resolves, Retyped
+included, and the log says `Retyped unreachable`. The same applies if the API
+URL is on a private network.
 
 ## When things fail
 
 - A failure that may be this machine's (the model or ffmpeg broke, the disk is
-  full, several audio hosts in a row unreachable) releases the job without using
-  an attempt. After a self-test failure, or 3 such failures in a row, the worker
-  stops claiming, waits 5 minutes (doubling up to an hour) and runs a self-test
-  before going on.
+  full) releases the job without using an attempt. After a self-test failure, or
+  3 such failures in a row, the worker stops claiming, waits 5 minutes (doubling
+  up to an hour) and runs a self-test before going on.
+- A download that fails on the network uses an attempt if Retyped takes the
+  failure report. If Retyped can't be reached either, the job is released, and
+  the worker claims nothing until that gets through. Failures from 3 audio hosts
+  in a row also pause claiming as above. A fault that cuts off audio hosts but
+  not Retyped therefore uses up attempts, at most about one an hour once the
+  pauses have grown.
 - A finished transcript is written to the state directory before it is sent, and
-  resent until Retyped accepts or refuses it, across restarts. At most 20 are
-  kept, 2 MB each, for 7 days.
+  resent until Retyped accepts or refuses it, across restarts. One that gets a
+  5xx doesn't hold back the others. At most 20 are kept, 2 MB each, for 7 days.
 
 ## Settings (environment)
 
