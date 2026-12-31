@@ -16,6 +16,7 @@ from django.utils import timezone
 from django.utils.html import strip_tags
 from django.utils.text import slugify
 
+from audio_processing import combined_step
 from audio_processing.models.mixins import (
     QuotableMixin,
     SearchableMixin,
@@ -857,9 +858,19 @@ class Episode(
                 results["errors"].append("Failed to generate transcript")
                 self.mark_processing_failed("Failed to generate transcript")
                 return results
+        # With COMBINED_CALL_ENABLED, one call answers most of the steps below.
+        # combined is None when the switch is off, else the fields that passed;
+        # any other field is made by its own call as before.
+        combined = None
+        if config.COMBINED_CALL_ENABLED:
+            self._set_processing_step("analysis")
+            combined = combined_step.run(self)
+        fields = combined or {}
         # Step 2: Apply tags
         self._set_processing_step("tags")
-        applied_tags = self.suggest_and_apply_tags()
+        applied_tags = (
+            "tags" in fields and combined_step.apply_tags(self, fields["tags"])
+        ) or self.suggest_and_apply_tags()
         if applied_tags:
             results["tags_applied"] = len(applied_tags)
             logger.info(f"Applied {len(applied_tags)} tags to: {self.raw_audio_url}")
@@ -875,7 +886,10 @@ class Episode(
             results["errors"].append("Failed to generate speaker script")
         # Step 4: Generate episode summary
         self._set_processing_step("summary")
-        summary = self.generate_summary()
+        if "summary" in fields:
+            summary = combined_step.apply_summary(self, fields["summary"])
+        else:
+            summary = self.generate_summary()
         if summary:
             results["summary_generated"] = True
             logger.info(f"Episode summary generated for: {self.raw_audio_url}")
@@ -883,7 +897,10 @@ class Episode(
             results["errors"].append("Failed to generate episode summary")
         # Step 5: Extract entities
         self._set_processing_step("entities")
-        entities = self.extract_entities()
+        if "entities" in fields:
+            entities = combined_step.apply_entities(self, fields["entities"])
+        else:
+            entities = self.extract_entities()
         if entities:
             results["entities_extracted"] = len(entities)
             logger.info(
@@ -893,7 +910,10 @@ class Episode(
             results["errors"].append("Failed to extract entities")
         # Step 6: Extract key quotes
         self._set_processing_step("quotes")
-        quotes = self.extract_quotes()
+        if combined is None:
+            quotes = self.extract_quotes()
+        else:
+            quotes = combined_step.quotes(self, combined.get("quotes"))
         if quotes:
             results["quotes_extracted"] = len(quotes)
             logger.info(f"Extracted {len(quotes)} quotes from: {self.raw_audio_url}")
@@ -904,7 +924,11 @@ class Episode(
         try:
             from audio_processing.models.topic import Topic
 
-            if Topic.set_episode_topics(self):
+            if "topic" in fields:
+                assigned = combined_step.apply_topic(self, fields["topic"])
+            else:
+                assigned = Topic.set_episode_topics(self)
+            if assigned:
                 results["topics_assigned"] = True
                 logger.info(f"Topics assigned for: {self.raw_audio_url}")
         except Exception as e:

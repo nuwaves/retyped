@@ -246,6 +246,17 @@ CONSTANCE_CONFIG = {
     "SUMMARY_MODEL": (CHAT_MODEL, "Model to use for generating summaries"),
     "TAG_MODEL": (CHAT_MODEL, "Model to use for picking topics"),
     "SPEAKER_MODEL": (CHAT_MODEL, "Model to use for speaker diarization"),
+    "COMBINED_CALL_ENABLED": (
+        False,
+        "Ask for summary, tags, entities, quotes and topic in one LLM call. A "
+        "field that comes back invalid is redone with its own call.",
+    ),
+    "COMBINED_CALL_MODEL": (CHAT_MODEL, "Model for the combined call"),
+    "COMBINED_CALL_REASONING_EFFORT": (
+        "",
+        "reasoning_effort sent with the combined call. Default leaves it out.",
+        "reasoning_effort",
+    ),
     "TEXT_TO_SPEECH_MODEL": (
         "whisper-large-v3-turbo",
         "Model to use for text-to-speech synthesis",
@@ -325,6 +336,20 @@ CONSTANCE_ADDITIONAL_FIELDS = {
                 ("batch", "Batch"),
                 ("realtime", "Realtime"),
                 ("worker", "Worker (mt1), Groq as backup"),
+            ),
+        },
+    ],
+    "reasoning_effort": [
+        "django.forms.fields.ChoiceField",
+        {
+            "widget": "django.forms.Select",
+            "required": False,
+            "choices": (
+                ("", "Default"),
+                ("none", "None"),
+                ("low", "Low"),
+                ("medium", "Medium"),
+                ("high", "High"),
             ),
         },
     ],
