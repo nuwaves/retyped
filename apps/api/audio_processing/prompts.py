@@ -1,13 +1,21 @@
 import json
 
+ENTITY_RULES = "Extract named entities (Person, Organization, Product) from the following text. Attempt to give a complete common first name and last name for - for example 'Joe Biden' and not 'Biden' but 'Bill Gates' and not 'William Gates'"
+
+QUOTE_CRITERIA = """Focus on snippets that are particularly:
+- Entertaining or funny
+- Controversial or thought-provoking
+- Informative or insightful
+- Memorable or quotable"""
+
 
 def get_entity_extraction_prompt(text):
     """
     Generate a prompt for extracting named entities from text.
     """
     return (
-        "Extract named entities (Person, Organization, Product) from the following text. Attempt to give a complete common first name and last name for - for example 'Joe Biden' and not 'Biden' but 'Bill Gates' and not 'William Gates'"
-        "Return a JSON array of objects with 'name' and 'type' (PERSON, ORGANIZATION, PRODUCT). Return only the JSON. Your entire response should be a valid JSON object."
+        ENTITY_RULES
+        + "Return a JSON array of objects with 'name' and 'type' (PERSON, ORGANIZATION, PRODUCT). Return only the JSON. Your entire response should be a valid JSON object."
         'Example: [{"name": "John Doe", "type": "PERSON"}, {"name": "Acme Corp", "type": "ORGANIZATION"}].\n\nText:\n'
         + text
     )
@@ -156,6 +164,30 @@ Respond with only this JSON object, filled in:
 {answer}"""
 
 
+SUMMARY_PURPOSE = """Write a summary of this podcast episode for someone deciding whether to listen, or who wants the substance without listening. It will be published on the episode's page."""
+
+SUMMARY_RULES = """Use this markdown structure exactly, with nothing before or after it:
+
+One opening paragraph of 2-3 sentences, with no heading or label: who is talking (names and roles) and what the episode is about. Do not start with "In this episode" or "This episode".
+
+## Key takeaways
+
+5 to 8 bullet points. Each one states a specific claim, argument, number, story or piece of advice from the conversation, and who made it when that matters. Write each so it makes sense on its own.
+
+## Notable quotes
+
+2 or 3 short quotes copied word for word from the transcript, each as a markdown blockquote ending with the speaker's name. Leave this section out if nothing is worth quoting or you cannot tell who said it.
+
+Rules:
+- 250 to 450 words in total.
+- Be concrete. Prefer "Fraser argues warehouses will absorb data lakes within five years" to "the guests discuss the future of data".
+- Every point must come from the transcript. Do not add background, opinions or predictions of your own, and do not write a conclusion, "future directions" or outlook section.
+- Do not repeat a point in different words.
+- Only people who take part in the conversation count as participants. Someone heard in a played clip, or only mentioned, is not one; neither are historical figures or people who have died.
+- The transcript is automatic speech-to-text and misspells names. Use the spelling from the show and episode descriptions when a name appears there.
+- Leave out sponsor reads, ads and requests to subscribe or rate the show."""
+
+
 def get_episode_summary_prompt(
     transcript,
     podcast_description,
@@ -176,33 +208,14 @@ def get_episode_summary_prompt(
     Returns:
         str: Formatted prompt for episode summary generation
     """
-    return f"""Write a summary of this podcast episode for someone deciding whether to listen, or who wants the substance without listening. It will be published on the episode's page.
+    return f"""{SUMMARY_PURPOSE}
 
 Show: {podcast_name}
 Episode title: {episode_title}
 Show description: {podcast_description}
 Episode description: {episode_description}
 
-Use this markdown structure exactly, with nothing before or after it:
-
-One opening paragraph of 2-3 sentences, with no heading or label: who is talking (names and roles) and what the episode is about. Do not start with "In this episode" or "This episode".
-
-## Key takeaways
-
-5 to 8 bullet points. Each one states a specific claim, argument, number, story or piece of advice from the conversation, and who made it when that matters. Write each so it makes sense on its own.
-
-## Notable quotes
-
-2 or 3 short quotes copied word for word from the transcript, each as a markdown blockquote ending with the speaker's name. Leave this section out if nothing is worth quoting or you cannot tell who said it.
-
-Rules:
-- 250 to 450 words in total.
-- Be concrete. Prefer "Fraser argues warehouses will absorb data lakes within five years" to "the guests discuss the future of data".
-- Every point must come from the transcript. Do not add background, opinions or predictions of your own, and do not write a conclusion, "future directions" or outlook section.
-- Do not repeat a point in different words.
-- Only people who take part in the conversation count as participants. Someone heard in a played clip, or only mentioned, is not one; neither are historical figures or people who have died.
-- The transcript is automatic speech-to-text and misspells names. Use the spelling from the show and episode descriptions when a name appears there.
-- Leave out sponsor reads, ads and requests to subscribe or rate the show.
+{SUMMARY_RULES}
 
 Transcript:
 {transcript}
@@ -220,11 +233,7 @@ def get_quote_extraction_prompt(transcript):
         str: Formatted prompt for quote extraction
     """
     return f"""Please analyze the following podcast episode transcript and extract up to 12 of the most interesting quotes.
-Focus on snippets that are particularly:
-- Entertaining or funny
-- Controversial or thought-provoking
-- Informative or insightful
-- Memorable or quotable
+{QUOTE_CRITERIA}
 
 For each quote, provide:
 1. The exact quote text (keep it concise, ideally 1-3 sentences)
