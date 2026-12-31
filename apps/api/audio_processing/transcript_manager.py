@@ -23,6 +23,7 @@ from datetime import timedelta
 import requests
 from constance import config
 from django.conf import settings
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -355,36 +356,56 @@ def should_wait_for_publisher(episode, now=None, publishes_cache=None):
     return publishes_cache[episode.podcast_id]
 
 
-def apply_publisher_transcript(episode, transcript):
+def apply_publisher_transcript(episode, transcript, only_if_missing=False):
     """
     Save a publisher transcript. An episode waiting for batch speech-to-text
-    has its workflow resumed instead.
+    or for the worker has its workflow resumed instead.
+
+    Downloading takes a while, so the episode is locked and read again first.
+    With only_if_missing, a transcript saved meanwhile is kept. Returns False
+    if nothing was saved.
     """
+    from audio_processing import worker_queue
     from audio_processing.models import Episode
     from audio_processing.tasks.episode_tasks import process_complete_workflow
 
-    episode.transcript = transcript.text
-    episode.transcript_source = transcript.source
-    fields = ["transcript", "transcript_source", "updated_at"]
-    resume = (
-        episode.processing_status == Episode.ProcessingStatus.QUEUED
-        and episode.processing_step == Episode.BATCH_PENDING_STEP
-    )
+    step = None
+    with transaction.atomic():
+        current = (
+            Episode.objects.select_for_update(of=("self",))
+            .filter(pk=episode.pk)
+            .first()
+        )
+        if current is None or (only_if_missing and current.transcript):
+            return False
+        current.transcript = transcript.text
+        current.transcript_source = transcript.source
+        fields = ["transcript", "transcript_source", "updated_at"]
+        if current.processing_status == Episode.ProcessingStatus.QUEUED:
+            step = current.processing_step
+        if step == Episode.BATCH_PENDING_STEP:
+            current.processing_step = ""
+            fields.append("processing_step")
+        current.save(update_fields=fields)
+        if step == Episode.WORKER_PENDING_STEP:
+            worker_queue.start_workflow(current)
+    episode.transcript = current.transcript
+    episode.transcript_source = current.transcript_source
+    resume = step in (Episode.BATCH_PENDING_STEP, Episode.WORKER_PENDING_STEP)
     if resume:
         episode.processing_step = ""
-        fields.append("processing_step")
-    episode.save(update_fields=fields)
     logger.info(
         f"Used publisher transcript ({transcript.format}, "
         f"speakers={transcript.has_speakers}) for episode {episode.id}"
     )
-    if resume:
+    if step == Episode.BATCH_PENDING_STEP:
         process_complete_workflow.delay(episode.id)
-    else:
+    elif not resume:
         # Make the new transcript searchable. Unprocessed episodes get no
         # workflow run to do it, so without this search would only ever see
         # their show notes.
         episode.index_to_search()
+    return True
 
 
 def resolve_batch_pending(episodes):
@@ -440,8 +461,9 @@ def find_publisher_transcripts(max_episodes=200, recent_days=14):
     for episode in candidates:
         transcript = best_publisher_transcript(episode)
         if transcript:
-            apply_publisher_transcript(episode, transcript)
-            applied += 1
+            applied += apply_publisher_transcript(
+                episode, transcript, only_if_missing=True
+            )
         else:
             # Don't download it again every hour; a feed refresh that changes
             # the links clears this.

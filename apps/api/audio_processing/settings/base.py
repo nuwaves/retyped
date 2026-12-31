@@ -134,6 +134,10 @@ AUDIO_CDN_URL = os.environ.get("AUDIO_CDN_URL", "https://cdn.retyped.xyz").rstri
 # Timeout in seconds for outbound HTTP calls (Groq, feeds, audio downloads).
 HTTP_TIMEOUT = int(os.environ.get("HTTP_TIMEOUT", "120"))
 
+# Bearer token for the outside transcription worker's endpoints (/worker/...).
+# Unset or shorter than 32 characters, they answer 404.
+WORKER_API_TOKEN = os.environ.get("WORKER_API_TOKEN", "")
+
 # OpenAI-compatible chat completions endpoint for the LLM steps (tags, entities,
 # quotes, summaries, speaker scripts, topics). Whisper transcription stays on Groq.
 LLM_API_URL = os.environ.get(
@@ -249,7 +253,9 @@ CONSTANCE_CONFIG = {
     "TRANSCRIPTION_MODE": (
         "batch",
         "How queued episodes are transcribed. Batch uses the Groq Batch API: half "
-        "the price, transcripts within 24 hours. Realtime transcribes right away.",
+        "the price, transcripts within 24 hours. Realtime transcribes right away. "
+        "Worker hands them to the outside worker (mt1) and uses Groq only if it "
+        "falls behind (WORKER_* settings).",
         "transcription_mode",
     ),
     "PUBLISHER_TRANSCRIPT_WAIT_HOURS": (
@@ -257,6 +263,41 @@ CONSTANCE_CONFIG = {
         "Hours a new episode waits for the publisher's transcript before our "
         "own speech-to-text runs, for podcasts that usually publish one. 0 "
         "turns waiting off.",
+    ),
+    "WORKER_GROQ_FALLBACK_HOURS": (
+        6,
+        "Worker mode: hours a new episode may wait for the worker before it "
+        "goes to Groq. 0 waits without limit (failed attempts still fall back).",
+    ),
+    "WORKER_USER_REQUEST_FALLBACK_HOURS": (
+        1,
+        "Worker mode: the same wait for an episode a user asked for, which then "
+        "goes to Groq's realtime API. 0 waits without limit.",
+    ),
+    "WORKER_FALLBACK_LEASE_GRACE_HOURS": (
+        2,
+        "Worker mode: hours past the fallback time that a transcription the "
+        "worker is still renewing may run before the episode goes to Groq.",
+    ),
+    "WORKER_MAX_ATTEMPTS": (
+        3,
+        "Worker mode: attempts before an episode goes to Groq (new) or is "
+        "given up (backlog).",
+    ),
+    "WORKER_BACKLOG_ENABLED": (
+        False,
+        "Worker mode: also transcribe older episodes, newest first, when no new "
+        "one is waiting. The backlog never goes to Groq.",
+    ),
+    "WORKER_BACKLOG_LLM_STEPS": (
+        False,
+        "Run tags, script, summary, entities, quotes and topics after a backlog "
+        "transcript (paid LLM calls; also copies the audio to S3). Off saves "
+        "the transcript only.",
+    ),
+    "WORKER_BACKLOG_PAUSED_PODCASTS": (
+        False,
+        "Include paused (inactive) podcasts in the backlog.",
     ),
     "LLM_SERVICE_TIER": (
         "flex",
@@ -280,7 +321,11 @@ CONSTANCE_ADDITIONAL_FIELDS = {
         "django.forms.fields.ChoiceField",
         {
             "widget": "django.forms.Select",
-            "choices": (("batch", "Batch"), ("realtime", "Realtime")),
+            "choices": (
+                ("batch", "Batch"),
+                ("realtime", "Realtime"),
+                ("worker", "Worker (mt1), Groq as backup"),
+            ),
         },
     ],
     "llm_service_tier": [

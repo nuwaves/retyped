@@ -11,6 +11,7 @@ from .processing_batch import ProcessingBatch
 from .quote import Quote
 from .tag import Tag
 from .topic import Topic
+from .transcription_job import TranscriptionJob
 from .user_analytics import UserAnalytics
 
 __all__ = [
@@ -28,4 +29,5 @@ __all__ = [
     "PodcastClaim",
     "ClaimVerification",
     "ContentRequest",
+    "TranscriptionJob",
 ]

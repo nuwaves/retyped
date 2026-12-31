@@ -342,6 +342,8 @@ def backfill_topics_for_recent_episodes():
         transcript__isnull=False,
         topics__isnull=True,
     ).distinct()
+    # Backlog transcripts saved without the LLM steps stay that way.
+    episodes = episodes.exclude(transcription_job__llm_deferred=True)
 
     queued = []
     for episode in episodes:

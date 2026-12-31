@@ -34,7 +34,7 @@ def public_audio_url(key):
 PRESIGNED_URL_EXPIRY = 7 * 24 * 60 * 60
 
 
-def audio_download_url(url):
+def audio_download_url(url, expires_in=PRESIGNED_URL_EXPIRY):
     """
     Return a URL that Groq and the worker can fetch. Audio we stored is saved as
     a public CDN URL; swap it for a presigned link to the bucket so downloads
@@ -46,5 +46,5 @@ def audio_download_url(url):
     return get_s3_client().generate_presigned_url(
         "get_object",
         Params={"Bucket": settings.AWS_S3_BUCKET, "Key": url[len(prefix) :]},
-        ExpiresIn=PRESIGNED_URL_EXPIRY,
+        ExpiresIn=expires_in,
     )
