@@ -16,7 +16,16 @@ from itertools import groupby
 
 from constance import config
 
-from audio_processing.prompts import get_speaker_names_prompt
+from audio_processing.prompts import (
+    get_speaker_check_prompt,
+    get_speaker_names_prompt,
+)
+from audio_processing.speaker_evidence import (
+    excerpts,
+    judged_names,
+    one_label_each,
+    verified_names,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +169,30 @@ def apply_names(transcript, names):
     return TURN.sub(rename, transcript)
 
 
+def evidenced_names(episode, parsed, proposed):
+    """
+    The proposed names a diarized transcript supports: set phrases first, then
+    one more model call over the other places those names are said. A failed
+    call only means fewer names.
+    """
+    show = episode.podcast.name
+    names = verified_names(parsed, proposed, show_name=show)
+    left = sorted(set(proposed.values()) - set(names.values()))
+    found = excerpts(parsed, left, show_name=show)
+    if not found:
+        return names
+    asked = sorted({excerpt["name"] for excerpt in found})
+    content = episode.get_groq_completion(
+        prompt=get_speaker_check_prompt(episode, asked, found),
+        model=getattr(config, "SPEAKER_MODEL", None),
+        max_tokens=NAMES_MAX_TOKENS,
+        temperature=0.1,
+    )
+    for label, name in judged_names(content, parsed, found, show_name=show).items():
+        names.setdefault(label, name)
+    return one_label_each(names)
+
+
 def name_speakers(episode):
     """
     Build the speaker script for a transcript with marked turns. Returns the
@@ -188,6 +221,9 @@ def name_speakers(episode):
     if names is None:
         logger.warning(f"Could not read speaker names for episode {episode.id}")
         return None
+    if episode.transcript_source == DIARIZED_SOURCE:
+        # Speech-to-text turns: the model's names are only proposals.
+        names = evidenced_names(episode, parsed, names)
     unnamed = sorted(set(samples) - set(names))
     logger.info(
         f"Matched speakers for episode {episode.id}: {names}"

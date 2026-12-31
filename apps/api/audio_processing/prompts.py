@@ -164,6 +164,37 @@ Respond with only this JSON object, filled in:
 {answer}"""
 
 
+def get_speaker_check_prompt(episode, names, excerpts):
+    """
+    Ask which "Speaker N" label each person is, from the places a name is said.
+
+    Args:
+        episode: The episode (for the show's name and title)
+        names: The people still to be placed
+        excerpts: [{"name": str, "text": str}], cited by their number
+    """
+    shown = "\n\n".join(
+        f"[{number}] about {excerpt['name']}\n{excerpt['text']}"
+        for number, excerpt in enumerate(excerpts, 1)
+    )
+    answer = json.dumps(dict.fromkeys(names, {"label": "Speaker N", "excerpt": 1}))
+    return f"""These excerpts come from a speech-to-text transcript of a podcast. "Speaker 1" and so on mark who is talking. For each person listed, decide which label IS that person.
+
+Podcast: {episode.podcast.name}
+Episode title: {episode.title}
+
+{shown}
+
+Guidelines:
+- Talking about someone is not evidence. Most names said in a podcast belong to people who are not the one talking next.
+- It counts only if, in one excerpt, the person introduces themselves; is introduced as about to speak and that label then speaks as them; is asked something by name and that label answers; or is thanked or greeted by name right after or before that label speaks as them.
+- Cite the number of that excerpt.
+- Answer null for a person when you are not sure. A wrong answer is worse than none.
+
+Respond with only this JSON object, filled in, with null for anyone you cannot place:
+{answer}"""
+
+
 SUMMARY_PURPOSE = """Write a summary of this podcast episode for someone deciding whether to listen, or who wants the substance without listening. It will be published on the episode's page."""
 
 SUMMARY_RULES = """Use this markdown structure exactly, with nothing before or after it:
