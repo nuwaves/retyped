@@ -205,3 +205,91 @@ class AnalyzeTest(SimpleTestCase):
         for transcript in ("", "  ", "a" * (ca.MAX_TRANSCRIPT_CHARS + 1)):
             result = ca.analyze(transcript, complete=complete, model="m", **INPUTS)
             self.assertEqual(result.values, {})
+
+
+class UnstorableTextTest(SimpleTestCase):
+    """Postgres refuses NUL and lone surrogates, so no field may carry them."""
+
+    BAD = ("\x00", "\ud800", "\udc00")
+
+    def test_summary_fails_alone(self):
+        for bad in self.BAD:
+            result = parse(answer(summary=f"good{bad}summary"))
+            self.assertEqual(set(result.errors), {"summary"}, repr(bad))
+
+    def test_entity_is_dropped(self):
+        for bad in self.BAD:
+            acme = {"name": f"Acme{bad}", "type": "ORGANIZATION"}
+            good = {"name": "Bill Gates", "type": "PERSON"}
+            result = parse(answer(entities=[acme, good]))
+            self.assertEqual(result.values["entities"], [good], repr(bad))
+            self.assertEqual(set(parse(answer(entities=[acme])).errors), {"entities"})
+
+    def test_quote_is_dropped_and_speaker_cleared(self):
+        for bad in self.BAD:
+            text = "they'll absorb data lakes"
+            result = parse(answer(quotes=[{"text": f"they'll absorb data{bad}lakes"}]))
+            self.assertEqual(set(result.errors), {"quotes"}, repr(bad))
+            result = parse(answer(quotes=[{"text": text, "speaker": f"F{bad}"}]))
+            self.assertEqual(
+                result.values["quotes"], [{"text": text, "speaker": None}], repr(bad)
+            )
+
+
+class UnclosedThinkTest(SimpleTestCase):
+    def test_a_draft_inside_unfinished_reasoning_is_not_the_answer(self):
+        for content in (
+            "<think>Maybe " + answer(),
+            "<think>done</think><think>again " + answer(),
+        ):
+            result = parse(content)
+            self.assertEqual(result.values, {})
+            self.assertEqual(set(result.errors), set(ca.FIELDS))
+        result = parse("<think>unfinished " + answer(), tags=[], topics=[])
+        self.assertEqual(result.values, {})
+
+    def test_summary_that_is_only_unfinished_reasoning(self):
+        result = parse(answer(summary="<think>Let me summarise"))
+        self.assertEqual(set(result.errors), {"summary"})
+
+    def test_a_summary_that_mentions_the_tag_is_kept(self):
+        text = "Models print a <think> tag."
+        self.assertEqual(parse(answer(summary=text)).values["summary"], text)
+
+
+class EchoedTemplateTest(SimpleTestCase):
+    def test_the_template_is_not_data(self):
+        result = parse(
+            answer(
+                summary="the summary, as markdown",
+                entities=[{"name": "John Doe", "type": "PERSON"}],
+                quotes=[{"text": "exact quote", "speaker": "Name or Unknown"}],
+            )
+        )
+        self.assertEqual(set(result.errors), {"summary", "entities", "quotes"})
+
+    def test_the_placeholder_speaker_is_no_speaker(self):
+        quote = {"text": "they'll absorb data lakes", "speaker": "Name or Unknown"}
+        result = parse(answer(quotes=[quote]))
+        self.assertIsNone(result.values["quotes"][0]["speaker"])
+
+    def test_a_john_doe_who_is_in_the_transcript_is_kept(self):
+        john = {"name": "John Doe", "type": "PERSON"}
+        result = parse(
+            answer(entities=[john]), transcript=TRANSCRIPT + " I'm John Doe."
+        )
+        self.assertEqual(result.values["entities"], [john])
+
+
+class ReraiseTest(SimpleTestCase):
+    def test_named_errors_are_not_swallowed(self):
+        class Stop(Exception):
+            pass
+
+        def complete(data):
+            raise Stop
+
+        with self.assertRaises(Stop):
+            ca.analyze(
+                TRANSCRIPT, complete=complete, model="m", reraise=(Stop,), **INPUTS
+            )

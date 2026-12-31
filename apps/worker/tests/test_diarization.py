@@ -20,6 +20,7 @@ import array
 import io
 import json
 import os
+import random
 import shutil
 import sys
 import tempfile
@@ -94,6 +95,8 @@ def audio(seconds):
     return array.array("f", ((i % 9973) / 9973 for i in range(count)))
 
 
+# Which turn a piece belongs to; SnapTest covers moving a boundary into a pause.
+@mock.patch.object(w, "TURN_SNAP_SECONDS", 0)
 class TurnChunksTest(unittest.TestCase):
     def cut(self, seconds, turns):
         samples = audio(seconds)
@@ -134,6 +137,58 @@ class TurnChunksTest(unittest.TestCase):
         self.assertEqual(sum(len(p) for _, _, p in plain), len(samples))
 
 
+class SnapTest(unittest.TestCase):
+    """A turn is cut in a nearby pause rather than mid-word."""
+
+    def cut(self, pause, turn=10.0, seconds=18):
+        # Flat audio has no quieter spot than any other.
+        samples = array.array("f", [0.5]) * (seconds * w.RATE)
+        if pause is not None:
+            a, b = int(pause * w.RATE), int((pause + 0.2) * w.RATE)
+            samples[a:b] = array.array("f", bytes((b - a) * 4))
+        pieces = list(
+            w.chunks(io.BytesIO(samples.tobytes()), turns=[(0.0, 1), (turn, 2)])
+        )
+        joined = array.array("f")
+        for _, _, piece, _ in pieces:
+            joined.extend(piece)
+        self.assertEqual(joined.tobytes(), samples.tobytes())
+        self.assertEqual([p[3] for p in pieces], [1, 2])
+        self.assertEqual(pieces[0][1], pieces[1][0])
+        return pieces[0][1]
+
+    def test_the_turn_moves_into_a_pause(self):
+        for pause in (9.3, 10.5):
+            self.assertAlmostEqual(self.cut(pause), pause + 0.1, delta=0.11)
+
+    def test_a_distant_pause_is_ignored(self):
+        self.assertEqual(self.cut(7.0), 10.0)
+
+    def test_nothing_quieter_leaves_the_turn(self):
+        self.assertEqual(self.cut(None), 10.0)
+
+    def test_any_turns_keep_every_sample_once(self):
+        rng = random.Random(7)
+        for _ in range(20):
+            samples = audio(rng.uniform(5, 70))
+            turns, start = [(0.0, 1)], 0.0
+            while start < 70:
+                start += rng.uniform(w.MIN_TURN_SECONDS, 25)
+                turns.append((start, len(turns) % 2 + 1))
+            joined = array.array("f")
+            for _, _, piece, _ in w.chunks(io.BytesIO(samples.tobytes()), turns=turns):
+                self.assertLessEqual(len(piece), w.CHUNK_MAX_SECONDS * w.RATE)
+                self.assertTrue(piece)
+                joined.extend(piece)
+            self.assertEqual(joined.tobytes(), samples.tobytes())
+
+    def test_a_turn_next_to_the_cap(self):
+        # The boundary may move, but no piece may pass the cap.
+        for turn, pause in ((19.8, 20.5), (20.0, 19.4)):
+            cut = self.cut(pause, turn=turn, seconds=30)
+            self.assertLessEqual(cut, w.CHUNK_MAX_SECONDS)
+
+
 FAKE = """#!{python}
 import sys, time
 mode = {mode!r}
@@ -148,7 +203,8 @@ elif mode == "huge":
         sys.stdout.write("x" * 1000000)
 else:
     assert sys.argv[1] == "diarize" and sys.argv[2].endswith(".wav"), sys.argv
-    assert "--offline" in sys.argv
+    assert sys.argv[sys.argv.index("--preset") + 1] == "v3-offline", sys.argv
+    assert "--offline" not in sys.argv, sys.argv
     print({output!r})
 """
 
@@ -207,6 +263,31 @@ class DiarizerTest(DiarizerCase):
         with self.assertRaises(w.Cancelled):
             self.diarizer("hang").turns(self.audio, cancel)
         self.assertLess(time.monotonic() - started, 20)
+
+
+@unittest.skipUnless(
+    shutil.which(os.environ.get("RETYPED_WORKER_DIARIZER") or "")
+    and os.path.isfile(os.environ.get("RETYPED_WORKER_DIARIZER_MODEL") or ""),
+    "set RETYPED_WORKER_DIARIZER and RETYPED_WORKER_DIARIZER_MODEL",
+)
+class RealDiarizerTest(unittest.TestCase):
+    """The real binary accepts our command for audio longer than a few minutes."""
+
+    def test_seven_minutes(self):
+        diarizer = w.configured_diarizer(os.environ)
+        with tempfile.TemporaryDirectory() as directory:
+            wav = os.path.join(directory, "long.wav")
+            output = os.path.join(directory, "out.json")
+            noise = random.Random(1).randbytes(w.RATE * 2)
+            with wave.open(wav, "wb") as out:
+                out.setnchannels(1)
+                out.setsampwidth(2)
+                out.setframerate(w.RATE)
+                for _ in range(7 * 60):
+                    out.writeframes(noise)
+            diarizer._run(wav, output, threading.Event())
+            with open(output, "rb") as f:
+                self.assertIsInstance(json.load(f)["segments"], list)
 
 
 class EngineTest(DiarizerCase):

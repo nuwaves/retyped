@@ -80,6 +80,9 @@ MAX_DIARIZER_OUTPUT = 5_000_000
 MAX_SPEAKERS = 20
 # Shorter turns are interjections; they stay with the speaker around them.
 MIN_TURN_SECONDS = 1.5
+# How far a turn may move to be cut in a pause. Under MIN_TURN_SECONDS, so
+# it never reaches the next turn.
+TURN_SNAP_SECONDS = 1.0
 
 
 class DownloadError(Exception):
@@ -411,6 +414,28 @@ def _quietest(samples, low, high):
     return cut
 
 
+def _nearby_pause(samples, cut, high):
+    """
+    cut, moved to the middle of a quieter tenth of a second within
+    TURN_SNAP_SECONDS of it, and no further than high. Ties go to the closest.
+    """
+    frame = RATE // 10
+    half = frame // 2
+    reach = int(TURN_SNAP_SECONDS * RATE) // frame
+    if cut + half > len(samples):
+        return cut
+    best = None
+    for step in range(-reach, reach + 1):
+        middle = cut + step * frame
+        if middle < half or middle > high or middle + half > len(samples):
+            continue
+        energy = sum(x * x for x in samples[middle - half : middle + half])
+        key = (energy, abs(step))
+        if best is None or key < best[0]:
+            best = (key, middle)
+    return cut if best is None else best[1]
+
+
 def chunks(
     stream, min_seconds=CHUNK_MIN_SECONDS, max_seconds=CHUNK_MAX_SECONDS, turns=None
 ):
@@ -419,7 +444,8 @@ def chunks(
     quiet. Holds only one piece in memory.
 
     With turns, [(start_seconds, speaker), ...] from speaker_turns, a piece
-    never spans two turns and each yield ends with its speaker.
+    never spans two turns and each yield ends with its speaker. The diarizer's
+    turn boundaries are moved into a nearby pause where there is one.
     """
     low, high = int(min_seconds * RATE), int(max_seconds * RATE)
     held = array.array("f")
@@ -438,8 +464,12 @@ def chunks(
         while ahead and ahead[0][0] <= offset:
             speaker = ahead.popleft()[1]
         left = ahead[0][0] - offset if ahead else None
-        if left is not None and left <= min(len(held), high):
-            cut = left
+        turned = left is not None and left <= min(len(held), high)
+        if turned:
+            end = min(len(held), high)
+            if len(ahead) > 1:
+                end = min(end, ahead[1][0] - offset - 1)
+            cut = _nearby_pause(held, left, end)
         elif len(held) <= high:
             cut = len(held)
         else:
@@ -448,6 +478,9 @@ def chunks(
             cut = _quietest(held, low, limit)
         piece = (offset / RATE, (offset + cut) / RATE, held[:cut])
         yield piece if turns is None else (*piece, speaker)
+        if turned:
+            # The cut may be a little before the boundary it stands for.
+            speaker = ahead.popleft()[1]
         offset += cut
         held = held[cut:]
         if offset > MAX_DURATION * RATE:
@@ -511,7 +544,7 @@ def speaker_turns(segments):
 
 
 class Diarizer:
-    """NeMo-Speech.cpp's offline diarizer, run as a separate command."""
+    """NeMo-Speech.cpp's diarizer in offline mode, run as a separate command."""
 
     def __init__(
         self, command, model, timeout=DIARIZE_TIMEOUT, max_seconds=DIARIZE_MAX_SECONDS
@@ -553,7 +586,8 @@ class Diarizer:
 
     def _run(self, wav, output, cancel):
         command = [self.command, "diarize", wav, "--model", self.model]
-        command += ["--offline", "--format", "json"]
+        # Not --offline, which refuses audio over about six minutes.
+        command += ["--preset", "v3-offline", "--format", "json"]
         with open(output, "wb") as out:
             process = subprocess.Popen(
                 command,

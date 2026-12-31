@@ -48,14 +48,19 @@ python3 -I /opt/retyped-worker/retyped_worker.py --self-test some-audio.mp3
 
 With a diarizer configured, and `SPEAKER_DIARIZATION_ENABLED` on in the API,
 newly queued episodes are first split by speaker. The audio is then cut at the
-speaker turns (turns under 1.5 s stay with the one around them, long turns are
-cut at quiet spots as before) and each segment says who spoke. The diarizer is
+speaker turns (turns under 1.5 s stay with the one around them, a turn may move
+up to 1 s to fall in a pause, long turns are cut at quiet spots as before) and each segment says who spoke. The diarizer is
 [NeMo-Speech.cpp](https://github.com/NVIDIA-NeMo/NeMo-Speech.cpp) 0.4.0 with
 the 8-bit Nemotron 3 diarization model, run as
 
 ```bash
-nemo-speech diarize audio.wav --model model.q8.gguf --offline --format json
+nemo-speech diarize audio.wav --model model.q8.gguf --preset v3-offline --format json
 ```
+
+Don't use `--offline`: it refuses audio over about 6 minutes. The preset is for
+V3 (Nemotron 3) models. To check the installed binary and model on 7 minutes of
+generated audio, run the tests with the two variables below set
+(`python -m unittest tests.test_diarization` in `apps/worker`, needs ffmpeg).
 
 Unpack the release for your machine and put the model next to it, readable by
 all (for example under `/opt/retyped-worker`), then

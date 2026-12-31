@@ -5,6 +5,7 @@ needs from an episode and store the fields that passed validation.
 
 import logging
 
+from billiard.exceptions import SoftTimeLimitExceeded
 from constance import config
 from django.conf import settings
 
@@ -17,7 +18,8 @@ logger = logging.getLogger(__name__)
 def run(episode):
     """
     {field: value} for the fields the combined call got right. Empty when it
-    could not be made, so every step runs on its own; never raises.
+    could not be made, so every step runs on its own. Only Celery's soft time
+    limit is raised.
     """
     from audio_processing.models.topic import Topic
 
@@ -40,7 +42,13 @@ def run(episode):
             episode_title=episode.title or "",
             podcast_description=podcast.description,
             episode_description=episode.description,
+            reraise=(SoftTimeLimitExceeded,),
         )
+        # The call takes minutes. Some later steps save the whole episode, so
+        # pick up a publisher transcript that arrived meanwhile.
+        episode.refresh_from_db(fields=["transcript", "transcript_source"])
+    except SoftTimeLimitExceeded:
+        raise
     except Exception:
         logger.exception(f"Combined call broke for episode {episode.id}")
         return {}
@@ -61,7 +69,7 @@ def apply_tags(episode, ids):
 
 def apply_summary(episode, summary):
     episode.summary = summary
-    episode.save()
+    episode.save(update_fields=["summary", "updated_at"])
     return summary
 
 

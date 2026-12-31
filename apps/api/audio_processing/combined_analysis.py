@@ -41,6 +41,13 @@ MAX_SPEAKER_CHARS = 2000
 
 APOSTROPHES = re.compile("['\u2018\u2019\u02bc\uff07`]")
 NOT_WORD = re.compile(r"[\W_]+")
+# Postgres refuses NUL and lone surrogates, which JSON escapes can carry.
+UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+
+# The example values in the prompt, which a model may send back as its answer.
+EXAMPLE_SUMMARY = "the summary, as markdown"
+EXAMPLE_NAME = "John Doe"
+EXAMPLE_SPEAKER = "Name or Unknown"
 
 
 @dataclass
@@ -76,10 +83,10 @@ def build_prompt(
 ):
     wanted = requested_fields(tags, topics, topic_text)
     keys = {
-        "summary": '"summary": "the summary, as markdown"',
+        "summary": f'"summary": "{EXAMPLE_SUMMARY}"',
         "tags": '"tags": [tag ids]',
-        "entities": '"entities": [{"name": "John Doe", "type": "PERSON"}]',
-        "quotes": '"quotes": [{"text": "exact quote", "speaker": "Name or Unknown"}]',
+        "entities": f'"entities": [{{"name": "{EXAMPLE_NAME}", "type": "PERSON"}}]',
+        "quotes": f'"quotes": [{{"text": "exact quote", "speaker": "{EXAMPLE_SPEAKER}"}}]',
         "topic": '"topic_id": topic id or null',
     }
     sections = [
@@ -170,8 +177,12 @@ def _summary(value):
     if not isinstance(value, str) or not value.strip():
         raise Invalid("empty summary")
     value = re.sub(r"<think>.*?</think>", "", value, flags=re.DOTALL).strip()
-    if not value:
+    if not value or value.startswith("<think>"):
         raise Invalid("empty summary")
+    if UNSTORABLE.search(value):
+        raise Invalid("unstorable characters")
+    if normalize(value) == normalize(EXAMPLE_SUMMARY):
+        raise Invalid("the prompt's example")
     return value
 
 
@@ -187,7 +198,10 @@ def _tags(value, allowed):
     return ids
 
 
-def _entities(value):
+def _entities(value, transcript):
+    haystack = f" {normalize(transcript)} "
+    # The prompt's example name, unless somebody really is called that.
+    echoed = f" {normalize(EXAMPLE_NAME)} " not in haystack
     found = {}
     for item in _list(value):
         if not isinstance(item, dict):
@@ -196,6 +210,8 @@ def _entities(value):
         if not isinstance(name, str) or kind not in ENTITY_TYPES:
             continue
         name = " ".join(name.split())
+        if UNSTORABLE.search(name) or (echoed and name == EXAMPLE_NAME):
+            continue
         if name and len(name) <= MAX_NAME_CHARS:
             found[name, kind] = {"name": name, "type": kind}
     if not found:
@@ -211,10 +227,16 @@ def _quotes(value, transcript):
             continue
         text = item["text"].strip()
         needle = normalize(text)
-        if len(needle) < MIN_QUOTE_CHARS or f" {needle} " not in haystack:
+        if (
+            UNSTORABLE.search(text)
+            or len(needle) < MIN_QUOTE_CHARS
+            or f" {needle} " not in haystack
+        ):
             continue
         speaker = item.get("speaker")
         speaker = speaker.strip() if isinstance(speaker, str) else ""
+        if speaker == EXAMPLE_SPEAKER or UNSTORABLE.search(speaker):
+            speaker = ""
         found.setdefault(
             needle, {"text": text, "speaker": speaker[:MAX_SPEAKER_CHARS] or None}
         )
@@ -233,7 +255,8 @@ def _load(content):
     """The first JSON object in the reply, tolerating fences and think blocks."""
     content = re.sub(r"<think>.*?</think>", "", content or "", flags=re.DOTALL)
     start = content.find("{")
-    if start < 0:
+    # A block that never closed: what follows is a draft, not the answer.
+    if start < 0 or "<think>" in content[:start]:
         return None
     try:
         # strict=False: models put raw newlines inside the markdown summary.
@@ -252,7 +275,7 @@ def parse_response(content, transcript, *, tags=(), topics=(), topic_text=None):
     checks = {
         "summary": _summary,
         "tags": lambda v: _tags(v, {tag["id"] for tag in tags}),
-        "entities": _entities,
+        "entities": lambda v: _entities(v, transcript),
         "quotes": lambda v: _quotes(v, transcript),
         "topic": lambda v: _topic(v, {topic["id"] for topic in topics}),
     }
@@ -283,11 +306,13 @@ def analyze(
     temperature=0.3,
     json_mode=True,
     max_chars=MAX_TRANSCRIPT_CHARS,
+    reraise=(),
     **inputs,
 ):
     """
     Make the one call and validate it. complete(request_body) returns the reply
-    text; if it raises, every requested field is reported as failed.
+    text; if it raises, every requested field is reported as failed, except
+    for the exception types in reraise, which are passed on.
     """
     lists = {
         "tags": inputs.get("tags", ()),
@@ -310,6 +335,8 @@ def analyze(
     )
     try:
         content = complete(data)
+    except reraise:
+        raise
     except Exception as e:  # the caller falls back to the single calls
         return _failed(wanted, f"request failed: {e}")
     return parse_response(content, transcript, **lists)

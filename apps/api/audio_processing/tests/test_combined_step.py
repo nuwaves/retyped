@@ -14,12 +14,14 @@ from json import dumps
 from unittest.mock import Mock, patch
 
 import requests
+from billiard.exceptions import SoftTimeLimitExceeded
 from constance.test import override_config
 from django.test import TestCase, override_settings
 
 from audio_processing.models import Episode, Podcast
 from audio_processing.models.tag import Tag
 from audio_processing.models.topic import Topic
+from audio_processing.tasks.episode_tasks import process_complete_workflow
 
 TRANSCRIPT = "We talk about warehouses. Warehouses will absorb data lakes soon."
 MARKER = "answer with ONE JSON object"
@@ -217,3 +219,58 @@ class CombinedStepTest(TestCase):
         self.run_workflow()
         self.assertNotIn("quotes", self.calls)
         self.assertEqual(self.state()[2], ["absorb data lakes soon"])
+
+    @override_config(COMBINED_CALL_ENABLED=True)
+    def test_unstorable_text_only_redoes_that_field(self):
+        cases = (
+            ("summary", "good\x00summary", "summary"),
+            ("summary", "good \ud800 summary", "summary"),
+            ("entities", [{"name": "Acme\x00", "type": "PERSON"}], "entities"),
+            ("quotes", [{"text": "absorb data\x00lakes soon"}], "quotes"),
+        )
+        for key, value, redone in cases:
+            with self.subTest(value=repr(value)):
+                Episode.objects.get(pk=self.episode.pk).quotes.all().delete()
+                good = self.answer[key]
+                self.answer[key] = value
+                process_complete_workflow(self.episode.pk)
+                self.episode.refresh_from_db()
+                self.answer[key] = good
+                self.assertEqual(self.episode.processing_status, "done")
+                self.assertIn(redone, self.calls)
+                self.calls = []
+
+    @override_config(COMBINED_CALL_ENABLED=True)
+    def test_soft_time_limit_is_not_swallowed(self):
+        self.combined_error = SoftTimeLimitExceeded()
+        with self.assertRaises(SoftTimeLimitExceeded):
+            self.run_workflow()
+        self.assertEqual(self.calls, ["combined"])
+
+    def publish_during(self, call):
+        """A publisher transcript is saved while the named request is out."""
+
+        def post(url, headers, json=None, timeout=None):
+            response = self.fake_post(url, headers, json=json, timeout=timeout)
+            if self.calls[-1] == call:
+                Episode.objects.filter(pk=self.episode.pk).update(
+                    transcript="Publisher text.", transcript_source="publisher:vtt"
+                )
+            if self.calls[-1] == "script" and call == "script":
+                response.json.return_value = {"choices": [{"message": {"content": ""}}]}
+            return response
+
+        with patch("audio_processing.utils.llm.requests.post", post):
+            self.run_workflow()
+        self.assertEqual(self.episode.transcript, "Publisher text.")
+        self.assertEqual(self.episode.transcript_source, "publisher:vtt")
+
+    @override_config(COMBINED_CALL_ENABLED=True)
+    def test_transcript_arriving_during_the_combined_call_is_kept(self):
+        self.publish_during("combined")
+        self.assertEqual(self.episode.summary, "combined summary")
+
+    @override_config(COMBINED_CALL_ENABLED=True)
+    def test_saving_the_summary_keeps_a_newer_transcript(self):
+        self.publish_during("script")
+        self.assertEqual(self.episode.summary, "combined summary")
