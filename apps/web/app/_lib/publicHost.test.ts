@@ -1,10 +1,5 @@
-import { NextRequest } from 'next/server';
 import { describe, expect, it } from 'vitest';
-import { middleware } from '../../middleware';
-import { isPublicAddress, isPublicUrl } from './publicHost';
-
-const resolvesTo = (...addresses: string[]) => async () =>
-  addresses.map((address) => ({ address }));
+import { isAllowedHost, isPublicAddress } from './publicHost';
 
 describe('isPublicAddress', () => {
   it('accepts public addresses', () => {
@@ -38,55 +33,29 @@ describe('isPublicAddress', () => {
   });
 });
 
-describe('isPublicUrl', () => {
-  it('accepts a public host', async () => {
-    expect(
-      await isPublicUrl('https://cdn.example.com/a.jpg', resolvesTo('1.1.1.1'))
-    ).toBe(true);
-  });
+describe('isAllowedHost', () => {
+  const host = (url: string) => new URL(url).hostname;
 
-  it('refuses a name that resolves to any other address', async () => {
-    expect(
-      await isPublicUrl(
-        'https://cdn.example.com/a.jpg',
-        resolvesTo('1.1.1.1', '10.0.0.1')
-      )
-    ).toBe(false);
-  });
-
-  it('refuses local hosts in any spelling', async () => {
-    for (const url of [
-      'http://localhost/a.jpg',
-      'http://backend:8000/a.jpg',
-      'http://db.internal/a.jpg',
-      'http://host.tail1234.ts.net./a.jpg',
-      'http://127.1/a.jpg',
-      'http://2130706433/a.jpg',
-      'http://[::1]/a.jpg',
-      'file:///etc/hostname',
-      'nonsense',
-    ]) {
-      expect(await isPublicUrl(url, resolvesTo('1.1.1.1')), url).toBe(false);
+  it('accepts public names and addresses', () => {
+    for (const url of ['https://cdn.example.com', 'http://1.1.1.1']) {
+      expect(isAllowedHost(host(url)), url).toBe(true);
     }
   });
-});
 
-describe('image middleware', () => {
-  const run = (url: string) =>
-    middleware(
-      new NextRequest(
-        `http://web/_next/image?w=64&q=75&url=${encodeURIComponent(url)}`
-      )
-    );
-
-  it('refuses a host that is not public', async () => {
-    expect((await run('http://127.0.0.1/a.png')).status).toBe(400);
-  });
-
-  it('passes public hosts and local files to Next', async () => {
-    for (const url of ['https://1.1.1.1/a.png', '/retyped.png']) {
-      const response = await run(url);
-      expect(response.headers.get('x-middleware-next'), url).toBe('1');
+  it('refuses local hosts in any spelling', () => {
+    for (const url of [
+      'http://localhost',
+      'http://backend:8000',
+      'http://db.internal',
+      'http://host.tail1234.ts.net.',
+      'http://127.1',
+      'http://2130706433',
+      'http://0x7f.0.0.1',
+      'http://017700000001',
+      'http://[::1]',
+      'http://[::ffff:127.0.0.1]',
+    ]) {
+      expect(isAllowedHost(host(url)), url).toBe(false);
     }
   });
 });

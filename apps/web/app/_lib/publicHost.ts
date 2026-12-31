@@ -1,4 +1,3 @@
-import { lookup } from 'node:dns/promises';
 import { BlockList, isIP } from 'node:net';
 
 // Address ranges that are not on the public internet.
@@ -42,33 +41,16 @@ export function isPublicAddress(address: string): boolean {
   }
 }
 
-type Resolve = (host: string) => Promise<{ address: string }[]>;
-
-const resolveAll: Resolve = (host) => lookup(host, { all: true });
-
-/** Whether a URL points at a host on the public internet. */
-export async function isPublicUrl(
-  value: string,
-  resolve: Resolve = resolveAll
-): Promise<boolean> {
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    return false;
-  }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
-
-  const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (isIP(host)) return isPublicAddress(host);
+/**
+ * Whether a URL's host may be fetched, judged by the URL alone. A name that
+ * passes still has to resolve to public addresses when it is connected to.
+ */
+export function isAllowedHost(
+  hostname: string,
+  isAllowedAddress: (address: string) => boolean = isPublicAddress
+): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (isIP(host)) return isAllowedAddress(host);
   // A name without a dot is a machine or container on the local network.
-  if (!host.includes('.') || INTERNAL_SUFFIXES.some((s) => host.endsWith(s))) {
-    return false;
-  }
-  try {
-    const found = await resolve(host);
-    return found.length > 0 && found.every((a) => isPublicAddress(a.address));
-  } catch {
-    return false;
-  }
+  return host.includes('.') && !INTERNAL_SUFFIXES.some((s) => host.endsWith(s));
 }
