@@ -1,7 +1,8 @@
 import http, { type RequestListener, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import zlib from 'node:zlib';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { fetchImage, type FetchImageOptions } from './fetchImage';
+import { createLimits, fetchImage, type FetchImageOptions } from './fetchImage';
 import { isPublicAddress } from './publicHost';
 
 // Loopback stand-ins: 127.0.0.2 plays a public host, 127.0.0.1 a private one.
@@ -17,13 +18,47 @@ let publicServer: Server;
 let privateServer: Server;
 let port: number;
 let privateHits = 0;
+let hits = 0;
+let open = 0;
+let peak = 0;
+
+const ENCODERS = {
+  gzip: zlib.gzipSync,
+  deflate: zlib.deflateSync,
+  br: zlib.brotliCompressSync,
+};
+// A small download that decompresses to far more than the limit.
+const INFLATES = Buffer.concat([PNG, Buffer.alloc(1_000_000)]);
 
 const redirect = (res: http.ServerResponse, location: string) =>
   res.writeHead(302, { location }).end();
 
 const handler: RequestListener = (req, res) => {
   const path = req.url ?? '';
-  if (path === '/image.png') {
+  hits++;
+  const [, encoding, variant] = /^\/(gzip|deflate|br)(?:\/(\w+))?$/.exec(path) ?? [];
+  if (encoding) {
+    const packed = ENCODERS[encoding as keyof typeof ENCODERS](variant === 'large' ? INFLATES : PNG);
+    res.writeHead(200, { 'content-encoding': encoding });
+    if (variant === 'stalls') res.write(packed.subarray(0, 8));
+    else res.end(variant === 'cut' ? packed.subarray(0, 20) : packed);
+  } else if (path.startsWith('/slow/')) {
+    peak = Math.max(peak, ++open);
+    setTimeout(() => {
+      open--;
+      res.end(PNG);
+    }, 20);
+  } else if (path.startsWith('/unstated/')) {
+    const size = Number(path.split('/')[2]);
+    res.write(Buffer.concat([PNG, Buffer.alloc(size)]));
+    setTimeout(() => res.end(), 100);
+  } else if (path === '/switches' || path === '/switches-bare') {
+    const upgrade = path === '/switches' ? 'Upgrade: other\r\nConnection: Upgrade\r\n' : '';
+    req.socket.write(`HTTP/1.1 101 Switching Protocols\r\n${upgrade}\r\n`);
+  } else if (path === '/chunked-large') {
+    res.writeHead(200).write(PNG);
+    res.end(Buffer.alloc(2000));
+  } else if (path === '/image.png') {
     res.writeHead(200, { 'cache-control': 'public, max-age=600' }).end(PNG);
   } else if (path === '/moved') redirect(res, '/image.png');
   else if (path === '/to-address') redirect(res, `http://${PRIVATE}:${port}/image.png`);
@@ -109,6 +144,10 @@ describe('fetchImage', () => {
       '/api/artwork?url=x',
       '/api/%61rtwork?url=x',
       '/_next/image?url=%2Fapi%2Fx%2F..%2Fartwork',
+      '//api/artwork?url=x',
+      '///api//artwork',
+      '/%2F%2Fapi/artwork',
+      '//_next/image?url=%2F%2Fapi%2Fartwork',
     ]) {
       await refusedWith(get(path), 400);
     }
@@ -159,11 +198,96 @@ describe('fetchImage', () => {
 
   it('limits the size', async () => {
     await refusedWith(get('/large', { maxBytes: 1000 }), 413);
+    await refusedWith(get('/chunked-large', { maxBytes: 1000 }), 413);
   });
 
   it('refuses anything that is not a raster image', async () => {
     await refusedWith(get('/html'), 415);
     await refusedWith(get('/svg'), 415);
     await refusedWith(get('/missing'), 404);
+  });
+
+  it('decompresses what a host compresses anyway', async () => {
+    for (const encoding of Object.keys(ENCODERS)) {
+      const image = await get(`/${encoding}`);
+      expect(image.body.equals(PNG)).toBe(true);
+      expect(image.contentType).toBe('image/png');
+    }
+  });
+
+  it('limits the decompressed size and time', async () => {
+    for (const encoding of Object.keys(ENCODERS)) {
+      await refusedWith(get(`/${encoding}/large`, { maxBytes: 100_000 }), 413);
+      await refusedWith(get(`/${encoding}/stalls`, { timeoutMs: 200 }), 504);
+      await refusedWith(get(`/${encoding}/cut`), 502);
+    }
+  });
+
+  it('settles when the server switches protocols', async () => {
+    for (const path of ['/switches', '/switches-bare']) {
+      const started = Date.now();
+      await expect(get(path, { timeoutMs: 300 })).rejects.toHaveProperty('status');
+      expect(Date.now() - started).toBeLessThan(2000);
+    }
+  });
+
+  it('limits simultaneous downloads, and still serves every image', async () => {
+    peak = 0;
+    const limits = createLimits({ downloads: 4 });
+    const images = await Promise.all(
+      Array.from({ length: 60 }, (_, i) => get(`/slow/${i}`, { limits }))
+    );
+    expect(images).toHaveLength(60);
+    expect(peak).toBe(4);
+  });
+
+  it('holds only so many bytes until they are released', async () => {
+    // Room for one image of a stated size.
+    const limits = createLimits({ bytes: PNG.length + 10 });
+    const first = await get('/image.png', { limits });
+    await refusedWith(get('/moved', { limits, timeoutMs: 200 }), 503);
+    const waiting = get('/moved', { limits });
+    first.release();
+    (await waiting).release();
+    // Of unknown size: counted as the largest allowed, then as its real size.
+    (await get('/gzip', { limits })).release();
+    (await get('/image.png', { limits, timeoutMs: 200 })).release();
+  });
+
+  it('counts an unstated size as large only once it is', async () => {
+    const limits = createLimits({ bytes: 20_000_000 });
+    // One still arriving leaves room for others.
+    const stalled = expect(get('/stalls', { limits, timeoutMs: 600 })).rejects.toBeDefined();
+    await new Promise((done) => setTimeout(done, 100));
+    (await get('/gzip', { limits, timeoutMs: 300 })).release();
+    await stalled;
+
+    // Large ones take turns, and all arrive.
+    const large = await Promise.all(
+      Array.from({ length: 4 }, async (_, i) => {
+        const image = await get(`/unstated/2000000/${i}`, { limits });
+        image.release();
+        return image.body.length;
+      })
+    );
+    expect(large).toEqual(Array(4).fill(PNG.length + 2_000_000));
+  });
+
+  it('downloads a URL once for requests that overlap', async () => {
+    const limits = createLimits({ bytes: PNG.length + 10 });
+    hits = 0;
+    const [one, two] = await Promise.all([
+      get('/image.png', { limits }),
+      get('/image.png', { limits }),
+    ]);
+    expect(hits).toBe(1);
+    expect(two.body).toBe(one.body);
+    // Held until both are done with it.
+    one.release();
+    one.release();
+    await refusedWith(get('/moved', { limits, timeoutMs: 200 }), 503);
+    two.release();
+    (await get('/image.png', { limits, timeoutMs: 200 })).release();
+    expect(hits).toBeGreaterThan(1);
   });
 });

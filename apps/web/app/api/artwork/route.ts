@@ -1,4 +1,5 @@
 import { fetchImage, ImageFetchError } from '@/app/_lib/fetchImage';
+import { imageStream } from '@/app/_lib/imageStream';
 
 /**
  * Serves remote podcast artwork from this origin, so that the image optimizer
@@ -11,7 +12,10 @@ export async function GET(request: Request) {
   const url = new URL(request.url).searchParams.get('url');
   try {
     const image = await fetchImage(url ?? '');
-    return new Response(new Uint8Array(image.body), {
+    // A HEAD request never reads the body.
+    const head = request.method === 'HEAD';
+    if (head) image.release();
+    return new Response(head ? null : imageStream(image), {
       headers: {
         'Content-Type': image.contentType,
         'Content-Length': String(image.body.length),
