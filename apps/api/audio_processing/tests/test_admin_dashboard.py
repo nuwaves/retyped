@@ -357,15 +357,12 @@ class AdminPagesTest(StatusTestCase):
         )
         self.assertContains(response, "already added")
 
-    @patch("audio_processing.admin.dashboard_views.requests.get")
+    @patch("audio_processing.admin.dashboard_views.safe_fetch.fetch_bytes")
     def test_add_feed_preview_and_create(self, mock_get):
-        mock_get.return_value = Mock(
-            content=b"""<?xml version="1.0"?><rss version="2.0"><channel>
+        mock_get.return_value = b"""<?xml version="1.0"?><rss version="2.0"><channel>
             <title>New Show</title>
             <item><title>Ep 1</title><enclosure url="https://n.example/1.mp3" type="audio/mpeg"/></item>
-            </channel></rss>""",
-            raise_for_status=Mock(),
-        )
+            </channel></rss>"""
         url = "https://new.example/rss"
 
         preview = self.client.post(

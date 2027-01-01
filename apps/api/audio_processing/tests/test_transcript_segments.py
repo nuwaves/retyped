@@ -10,7 +10,7 @@ from audio_processing.models import Episode, Podcast, ProcessingBatch
 from audio_processing.models.mixins import audio_chunking
 
 POST = "audio_processing.models.mixins.groq_mixin.requests.post"
-GET = "audio_processing.models.mixins.groq_mixin.requests.get"
+GET = "audio_processing.models.mixins.groq_mixin.safe_fetch.get"
 
 VERBOSE = {
     "text": " Hello there. General Kenobi.",
@@ -105,7 +105,7 @@ class StoreSegmentsTest(TestCase):
 
     def _download(self, mock_get):
         download = MagicMock()
-        download.iter_content.return_value = [b"audio"]
+        download.raw.read.side_effect = [b"audio", b""]
         mock_get.return_value.__enter__.return_value = download
 
     @patch(POST)

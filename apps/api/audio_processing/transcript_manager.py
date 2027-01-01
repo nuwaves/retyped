@@ -27,6 +27,8 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
+from audio_processing.utils import safe_fetch
+
 logger = logging.getLogger(__name__)
 
 PODCAST_NS = "https://podcastindex.org/namespace/1.0"
@@ -276,14 +278,20 @@ def ranked_links(links):
 def fetch_transcript(url, fmt):
     """Download and parse one transcript file. Returns PublisherTranscript or None."""
     try:
-        resp = requests.get(
+        with safe_fetch.get(
             url,
+            deadline=safe_fetch.FEED_DEADLINE,
             timeout=settings.HTTP_TIMEOUT,
             headers={"User-Agent": USER_AGENT},
             stream=True,
-        )
-        resp.raise_for_status()
-        body = resp.raw.read(MAX_TRANSCRIPT_BYTES + 1, decode_content=True)
+        ) as resp:
+            resp.raise_for_status()
+            body = safe_fetch.LimitedReader(
+                resp.raw,
+                safe_fetch.MAX_FEED_BYTES,
+                safe_fetch.FEED_DEADLINE,
+                decode_content=True,
+            ).read(MAX_TRANSCRIPT_BYTES + 1)
         if len(body) > MAX_TRANSCRIPT_BYTES:
             logger.warning(f"Transcript too large, skipping: {url}")
             return None

@@ -137,7 +137,8 @@ class PodcastFeedProcessingTest(TestCase):
             result = self.podcast.fetch_feed()
 
         self.assertIsNotNone(result)
-        mock_parse.assert_called_once_with(b"<rss/>")
+        mock_parse.assert_called_once()
+        self.assertEqual(mock_parse.call_args.args[0].getvalue(), b"<rss/>")
         mock_update.assert_called_once_with(mock_feed)
 
     @patch("audio_processing.models.podcast.feedparser.parse")

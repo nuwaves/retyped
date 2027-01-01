@@ -4,6 +4,7 @@ and per-podcast episode management. Wired up in audio_processing/admin_site.py,
 which wraps each one in admin_view (staff login required).
 """
 
+import io
 import logging
 from datetime import UTC, datetime, timedelta
 
@@ -27,6 +28,7 @@ from audio_processing.admin.forms import (
 )
 from audio_processing.models import Episode, Podcast
 from audio_processing.tasks.podcast_tasks import import_podcast, process_podcast_by_id
+from audio_processing.utils import safe_fetch
 
 logger = logging.getLogger(__name__)
 
@@ -147,15 +149,14 @@ def dashboard_context():
 def _fetch_feed_preview(url):
     """Download and parse a feed for preview. Returns (feed, error_message)."""
     try:
-        response = requests.get(
+        content = safe_fetch.fetch_bytes(
             url,
             timeout=FEED_PREVIEW_TIMEOUT,
             headers={"User-Agent": "RetypedFeedPreview/1.0"},
         )
-        response.raise_for_status()
     except requests.RequestException as e:
         return None, f"Couldn't download the feed: {e}"
-    feed = feedparser.parse(response.content)
+    feed = feedparser.parse(io.BytesIO(content))
     if not feed.entries:
         return None, "That URL didn't return any podcast episodes. Is it an RSS feed?"
     return feed, None
