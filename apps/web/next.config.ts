@@ -29,15 +29,12 @@ const nextConfig: NextConfig = {
   },
 
   images: {
-    remotePatterns: [
-      {
-        protocol: "https",
-        hostname: "**",
-      },
-      {
-        protocol: "http",
-        hostname: "**",
-      },
+    // Remote images go through /api/artwork (see imageLoader), so the optimizer
+    // itself only reads these local paths and static imports.
+    loaderFile: "./app/_lib/imageLoader.ts",
+    localPatterns: [
+      { pathname: "/api/artwork" },
+      { pathname: "/placeholder-podcast.png", search: "" },
     ],
     deviceSizes: [320, 384, 640, 750, 828, 1080, 1200, 1920, 2048, 3840],
     imageSizes: [64, 75, 288, 302],
