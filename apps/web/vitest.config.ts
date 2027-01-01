@@ -5,6 +5,7 @@ export default defineConfig({
   resolve: {
     alias: { '@': fileURLToPath(new URL('./', import.meta.url)) },
   },
+  esbuild: { jsx: 'automatic' },
   test: {
     environment: 'node',
     include: ['app/**/*.test.ts'],
