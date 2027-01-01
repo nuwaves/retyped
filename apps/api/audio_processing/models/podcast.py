@@ -1,5 +1,6 @@
 import io
 import logging
+import re
 import time
 from datetime import datetime
 
@@ -8,12 +9,14 @@ import requests
 from django.conf import settings
 from django.contrib.postgres.indexes import GinIndex
 from django.contrib.postgres.search import SearchVectorField
+from django.core.validators import RegexValidator
 from django.db import models
 from django.utils import timezone
 
 from audio_processing.models.mixins import (
     SearchableMixin,
 )
+from audio_processing.speaker_names import NOT_A_NAME
 from audio_processing.transcript_manager import (
     USER_AGENT,
     extract_transcript_links,
@@ -21,6 +24,20 @@ from audio_processing.transcript_manager import (
 from audio_processing.utils import safe_fetch
 
 logger = logging.getLogger(__name__)
+
+
+# One entry that reads like several people.
+SEVERAL_PEOPLE = r"[;&]|\s[Aa][Nn][Dd]\s"
+
+
+def split_names(value):
+    """Names from a comma or newline separated string, tidied and deduplicated."""
+    names = {}
+    for part in re.split(r"[,\n]", value or ""):
+        name = " ".join(part.split())
+        if name:
+            names.setdefault(name.casefold(), name)
+    return list(names.values())
 
 
 class Podcast(models.Model, SearchableMixin):
@@ -87,6 +104,23 @@ class Podcast(models.Model, SearchableMixin):
         blank=True, null=True, help_text="Last build date from RSS"
     )
 
+    # Set by staff; feeds don't carry it (see _save_feed_data).
+    hosts = models.CharField(
+        max_length=500,
+        blank=True,
+        default="",
+        db_default="",
+        validators=[
+            RegexValidator(":", "Names can't contain a colon.", inverse_match=True),
+            RegexValidator(
+                SEVERAL_PEOPLE,
+                "Separate hosts with commas, one person each (no ';', '&' or 'and').",
+                inverse_match=True,
+            ),
+        ],
+        help_text="The show's usual hosts, separated by commas. Used to name the host in transcripts.",
+    )
+
     # System fields
     is_active = models.BooleanField(
         default=True, help_text="Whether to actively process this podcast"
@@ -124,6 +158,8 @@ class Podcast(models.Model, SearchableMixin):
     def save(self, *args, **kwargs):
         from django.utils.text import slugify
 
+        self.hosts = ", ".join(split_names(self.hosts))
+
         if not self.slug and self.name:
             base_slug = slugify(self.name)
             slug = base_slug
@@ -138,6 +174,17 @@ class Podcast(models.Model, SearchableMixin):
 
     def get_absolute_url(self):
         return "/shows/" + self.slug
+
+    def clean_fields(self, exclude=None):
+        # Validate hosts as save() stores it: ", " can make it longer.
+        if not exclude or "hosts" not in exclude:
+            self.hosts = ", ".join(split_names(self.hosts))
+        super().clean_fields(exclude=exclude)
+
+    @property
+    def host_names(self):
+        """The usual hosts as a list; generic words like "Host" don't count."""
+        return [n for n in split_names(self.hosts) if n.lower() not in NOT_A_NAME]
 
     def fetch_feed(self):
         """
@@ -292,11 +339,27 @@ class Podcast(models.Model, SearchableMixin):
             except Exception as e:
                 logger.warning(f"Failed to parse last_build_date: {str(e)}")
 
-        self.save()
+        self._save_feed_data()
         logger.info(f"Updated podcast metadata: {self.name}")
 
         # Debug: Log available attributes to help with troubleshooting
         self._debug_feed_attributes(feed_info)
+
+    def _save_feed_data(self):
+        """
+        save() for feed refreshes. It leaves hosts as it is in the database, so
+        a refresh that loaded the show before staff set them can't undo that.
+        """
+        if self._state.adding:
+            self.save()
+            return
+        self.save(
+            update_fields=[
+                field.name
+                for field in self._meta.concrete_fields
+                if not field.primary_key and field.name != "hosts"
+            ]
+        )
 
     def _debug_feed_attributes(self, feed_info):
         """Debug method to log available feed attributes."""
@@ -420,7 +483,7 @@ class Podcast(models.Model, SearchableMixin):
 
         # Update last_processed timestamp
         self.last_processed = timezone.now()
-        self.save()
+        self._save_feed_data()
 
         summary = {
             "total_entries": len(feed.entries),

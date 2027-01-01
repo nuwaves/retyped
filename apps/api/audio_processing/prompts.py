@@ -35,6 +35,19 @@ Do not include any additional text or explanations.
 Use only the provided tags ids and do not select more than 10 tags."""
 
 
+def usual_hosts_note(podcast):
+    """The prompt line naming the show's usual hosts, or "" if none are set."""
+    names = getattr(podcast, "host_names", None)
+    if not names:
+        return ""
+    return (
+        f"Usual hosts of this show: {', '.join(names)}. When one of them is hosting "
+        "this episode, use their name for that person. A guest host may be present, "
+        "so don't force a name if the transcript shows someone else hosting. Never "
+        "label a guest with a host's name.\n"
+    )
+
+
 def get_speaker_transcript_prompt(
     episode,
     transcript=None,
@@ -108,8 +121,10 @@ Ezra Klein: Here's my first question for you...
 
 Please use this additional information to intuit which speakers are talking at any point:
 
-Podcast description: {episode.podcast.description}
+Podcast: {episode.podcast.name}
+{usual_hosts_note(episode.podcast)}Podcast description: {episode.podcast.description}
 Podcast summary: {episode.podcast.summary}
+Episode title: {episode.title}
 Episode description: {episode.description}
 """
 
@@ -134,7 +149,7 @@ def get_speaker_names_prompt(episode, intro, samples):
 Podcast: {episode.podcast.name}
 Podcast description: {episode.podcast.description}
 Podcast summary: {episode.podcast.summary}
-Episode title: {episode.title}
+{usual_hosts_note(episode.podcast)}Episode title: {episode.title}
 Episode description: {episode.description}
 
 Opening of the transcript:
@@ -209,12 +224,13 @@ Transcript:
 """
 
 
-def get_quote_extraction_prompt(transcript):
+def get_quote_extraction_prompt(transcript, podcast=None):
     """
     Generate a prompt for extracting key quotes from a podcast episode transcript.
 
     Args:
         transcript: The podcast transcript to analyze for quotes
+        podcast: The show, so a quote names its host instead of "Host"
 
     Returns:
         str: Formatted prompt for quote extraction
@@ -242,7 +258,7 @@ Format your response as JSON with this structure:
     ]
 }}
 
-Transcript:
+{usual_hosts_note(podcast)}Transcript:
 {transcript}"""
 
 
