@@ -100,7 +100,8 @@ class TaggableMixin:
 
         # Build the prompt for Groq
         prompt = get_tag_suggestion_prompt(tag_list, self.transcript)
-        logger.info(f"Generated prompt for tag suggestions: {prompt}")
+        # The prompt holds the whole transcript, so only its size is logged.
+        logger.info(f"Tag suggestion prompt is {len(prompt)} characters")
 
         # Call Groq LLM for tag suggestions
         llm_response = self.get_groq_completion(prompt)

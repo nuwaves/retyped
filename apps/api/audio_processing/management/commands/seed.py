@@ -1,3 +1,5 @@
+import os
+import secrets
 from datetime import timedelta
 
 from django.contrib.auth.models import User
@@ -28,7 +30,8 @@ class Command(BaseCommand):
         """Create a default admin user for development"""
         username = "admin"
         email = "admin@example.com"
-        password = "admin123"
+        given = os.environ.get("SEED_ADMIN_PASSWORD")
+        password = given or secrets.token_urlsafe(16)
 
         if User.objects.filter(username=username).exists():
             self.stdout.write(
@@ -39,8 +42,10 @@ class Command(BaseCommand):
         # Create superuser
         User.objects.create_superuser(username=username, email=email, password=password)
 
+        # A generated password is shown once; one you supplied is not echoed.
+        shown = "(from SEED_ADMIN_PASSWORD)" if given else password
         self.stdout.write(
-            self.style.SUCCESS(f"Created admin user: {username} / {password}")
+            self.style.SUCCESS(f"Created admin user: {username} / {shown}")
         )
 
     def create_sample_tags(self):

@@ -17,7 +17,7 @@ To populate a test user, a podcast, and a few tags you can do this: `DJANGO_SETT
 
 Then, start the server: `DJANGO_SETTINGS_MODULE=audio_processing.settings.dev python manage.py runserver`
 
-Point a browser to: http://localhost:8000/admin/audio_processing/tag/. You should be able to login with "admin" and "admin123" and see some test tags. 
+Point a browser to: http://localhost:8000/admin/audio_processing/tag/. You should be able to login as "admin" with the password `seed` printed (or the one you set in `SEED_ADMIN_PASSWORD`) and see some test tags. 
 
 ## Running a Celery Worker
 
