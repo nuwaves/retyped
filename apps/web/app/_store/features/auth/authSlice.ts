@@ -28,7 +28,6 @@ export const { setAuthToken, clearAuthToken } = authSlice.actions;
 // Selectors
 export const selectBackendToken = (state: RootState) => state.auth.backendToken;
 export const selectAccessToken = (state: RootState) => state.auth.backendToken?.access_token || null;
-export const selectRefreshToken = (state: RootState) => state.auth.backendToken?.refresh_token || null;
 export const selectUser = (state: RootState) => state.auth.backendToken?.user || null;
 export const selectIsAuthenticated = (state: RootState) => !!state.auth.backendToken?.access_token;
 
