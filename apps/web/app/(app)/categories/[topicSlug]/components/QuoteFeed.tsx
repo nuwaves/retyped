@@ -1,13 +1,11 @@
 'use client';
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import Image from 'next/image';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { faQuoteLeft } from '@/app/_lib/icons';
-import LoadingSpinner from '@/app/_components/common/LoadingSpinner';
-import InfiniteScrollTrigger from '@/app/_components/common/InfiniteScrollTrigger';
-import { useInfiniteScroll } from '@/app/_hooks/useInfiniteScroll';
+import Button from '@/app/_components/common/Button';
 import { appendNew, fetchTopicPage } from '@/app/_lib/topicPages';
 import { TopicQuote } from '@/app/_types';
 
@@ -25,6 +23,17 @@ export default function QuoteFeed({ topicSlug, initialQuotes, totalCount }: Quot
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState(false);
   const [hasMore, setHasMore] = useState(initialQuotes.length < totalCount);
+  const listRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLDivElement>(null);
+  const [focusIndex, setFocusIndex] = useState<number | null>(null);
+
+  // A keyboard user carries on from the first quote that was just added.
+  useEffect(() => {
+    if (focusIndex === null) return;
+    const index = Math.min(focusIndex, quotes.length - 1);
+    listRef.current?.children[index]?.querySelector('a')?.focus({ preventScroll: true });
+    setFocusIndex(null);
+  }, [focusIndex, quotes.length]);
 
   const loadMore = useCallback(async () => {
     if (isLoading || !hasMore) return;
@@ -35,38 +44,46 @@ export default function QuoteFeed({ topicSlug, initialQuotes, totalCount }: Quot
       setQuotes((prev) => appendNew(prev, data.results));
       setOffset((prev) => prev + data.results.length);
       setHasMore(data.next !== null);
+      // Only if focus is still on the button: don't pull it from somewhere else.
+      if (buttonRef.current?.contains(document.activeElement)) setFocusIndex(quotes.length);
     } catch {
       setError(true);
     } finally {
       setIsLoading(false);
     }
-  }, [isLoading, hasMore, topicSlug, offset]);
-
-  const { ref } = useInfiniteScroll({ onLoadMore: loadMore, hasMore, loading: isLoading });
+  }, [isLoading, hasMore, topicSlug, offset, quotes.length]);
 
   if (quotes.length === 0) return null;
 
   return (
-    <div className="flex flex-col gap-4">
+    <div ref={listRef} className="flex flex-col gap-4">
       {quotes.map((quote) => (
         <QuoteCard key={quote.id} quote={quote} />
       ))}
 
       {error && (
-        <p className="text-center text-red-500 py-4 text-sm">
-          Failed to load more quotes.{' '}
-          <button type="button" onClick={loadMore} className="underline cursor-pointer">
-            Try again
-          </button>
+        <p role="alert" className="text-center text-red-700 text-sm">
+          Failed to load more quotes.
         </p>
       )}
 
-      {isLoading && <LoadingSpinner />}
-
-      {hasMore && !isLoading && !error && <InfiniteScrollTrigger triggerRef={ref} />}
+      {hasMore && (
+        <div ref={buttonRef} className="flex justify-center py-2">
+          {/* aria-disabled, not disabled: a disabled button drops keyboard focus. */}
+          <Button
+            type="button"
+            variant="outline"
+            className="md:min-h-11! aria-disabled:opacity-60"
+            aria-disabled={isLoading}
+            onClick={loadMore}
+          >
+            {isLoading ? 'Loading...' : error ? 'Try again' : 'Show more quotes'}
+          </Button>
+        </div>
+      )}
 
       {!hasMore && quotes.length > 0 && (
-        <p className="text-center text-gray-400 text-sm py-6">No more quotes</p>
+        <p className="text-center text-gray-600 text-sm py-6">No more quotes</p>
       )}
     </div>
   );
